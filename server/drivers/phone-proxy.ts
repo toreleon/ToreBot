@@ -1,12 +1,23 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 
 import { PHONE_STEP_TOOLS, type PhoneStepTool } from "../../shared/phone-steps.ts";
-import { ANDROID_EMULATOR_APP, ANDROID_EMULATOR_BROKER, ANDROID_EMULATOR_CLAIM, ANDROID_EMULATOR_NOTIFICATION_REVIEW, type AndroidEmulatorClaim } from "../../shared/android-emulator.ts";
+import { ANDROID_EMULATOR_APP, ANDROID_EMULATOR_BROKER, ANDROID_EMULATOR_CLAIM, ANDROID_EMULATOR_DATA_DIR, ANDROID_EMULATOR_NOTIFICATION_REVIEW, ANDROID_PROFILE_VIEW, ANDROID_TINDER_CHAT, ANDROID_TINDER_PROFILE, TINDER_AUTO_SAVE_PROFILE, TINDER_PROFILE_WORKSPACE, type AndroidEmulatorClaim } from "../../shared/android-emulator.ts";
 import { CONTROL_ACT_WITHIN_MS, CONTROL_WAIT_MS } from "../control-client.ts";
+import { MCP_CONTEXT_ONLY_IMAGES } from "../mcp-tool-images.ts";
 import { emulatorAdbArgs, emulatorTransport, parseAndroidEmulator, parseAvd, type AndroidEmulator, type Avd } from "../phone-screen/emulator.ts";
+import { openNativeProfileReader } from "../phone-screen/native-profile-reader.ts";
+import { openPhoneSendJournal } from "../phone-screen/phone-send-journal.ts";
+import { ensureScrcpyServer } from "../phone-screen/scrcpy-server-file.ts";
+import { control, textMessage } from "../phone-screen/scrcpy-wire.ts";
+import { openPhoneSession } from "../phone-screen/session.ts";
+import { manageTinderChat, TINDER_CHAT_ACTIONS, TINDER_DRAFT_LIMIT } from "../phone-screen/tinder-chat.ts";
+import { manageTinderProfile, tinderProfileTool } from "../phone-screen/tinder-own-profile.ts";
+import { tinderPhotoUpload } from "../phone-screen/tinder-photo-upload.ts";
+import { readTinderProfile, readTinderProfileImages, saveTinderProfile, visibleTinderProfile } from "../phone-screen/tinder-profile.ts";
 import { callManagedPhone, runPhoneMcp } from "./phone-proxy-mcp.ts";
 import { displayCommands, openAssignedApp, readToolApp, restrictDevice, type PhoneToolApp } from "./phone-use-app.ts";
 
@@ -32,7 +43,7 @@ export type EnsureClaim = (midCall?: boolean, tool?: string) => Promise<ClaimOut
 type Adb = typeof runAdb;
 export type OnDevice = (serial: string, args: string[], binary?: boolean) => Promise<Buffer>;
 export type PhoneToolDisplay = { id: number; read(): Promise<UiNode[]>; screenshot(png: boolean): Promise<Buffer>; paste(text: string): Promise<void> };
-type ManagedToolContext = { display?: PhoneToolDisplay; paste?: PhoneToolDisplay["paste"] };
+type ManagedToolContext = { dataDir: string; display?: PhoneToolDisplay; paste?: PhoneToolDisplay["paste"]; env?: NodeJS.ProcessEnv; submittedPhotos?: Set<string> };
 
 const MAX_ADB_OUTPUT = 16 * 1024 * 1024;
 const PHONE_BUSY_TEXT = "Another thread is using the phone. This call was not performed. Pause phone work until that thread finishes, then read the screen again before acting.";
@@ -390,6 +401,44 @@ const SINGLE_TOOLS = [
   { name: "press", description: "Press an Android navigation or keyboard key. wakeup turns the screen on and sleep turns it off.", inputSchema: { type: "object", properties: { key: { type: "string", enum: Object.keys(KEYCODES) }, serial: { type: "string" } }, required: ["key"] } },
 ] as const;
 
+const PROFILE_VIEW_TOOL = {
+  name: ANDROID_PROFILE_VIEW,
+  description: "Read the open Tinder profile's name, age, Looking For, About Me, Essentials, Lifestyle, Basics, and Interests in one JSON response. By default, the result includes cropped photos in carousel order and reports which pages were captured. Set include_images to false for text only. The tool can scroll within the profile and advance its photo carousel. Open a profile's details before calling.",
+  inputSchema: { type: "object", properties: {
+    serial: { type: "string" },
+    include_images: { type: "boolean", default: true, description: "Include cropped images from the open profile's carousel." },
+  } },
+  annotations: { readOnlyHint: false, destructiveHint: false },
+} as const;
+
+const TINDER_CHAT_TOOL = {
+  name: ANDROID_TINDER_CHAT,
+  description: "Manage Tinder chats on the Phone. Use list for visible conversations and new matches, read for visible messages in the open chat or the exact name from the list, and draft to prepare a reply in the named composer. Use send when asked to send that reply, passing the same name and text as the draft.",
+  inputSchema: { type: "object", properties: {
+    action: { type: "string", enum: TINDER_CHAT_ACTIONS },
+    serial: { type: "string" },
+    name: { type: "string", description: "Exact match name from list. Required for draft and send." },
+    text: { type: "string", maxLength: TINDER_DRAFT_LIMIT, description: "Exact reply text for draft and send." },
+  }, required: ["action"] },
+  annotations: { readOnlyHint: false, destructiveHint: false },
+} as const;
+
+const TINDER_NOTIFICATION_CHAT_TOOL = {
+  ...TINDER_CHAT_TOOL,
+  description: "List visible Tinder conversations or read the named conversation to review a new message notification.",
+  inputSchema: { type: "object", properties: {
+    action: { type: "string", enum: ["list", "read"] },
+    serial: TINDER_CHAT_TOOL.inputSchema.properties.serial,
+    name: { type: "string", description: "Exact match name from the Messages list." },
+  }, required: ["action"] },
+} as const;
+
+const TINDER_NOTIFICATION_OPEN_TOOL = {
+  name: "open_app",
+  description: "Bring Tinder to the foreground on the assigned emulator.",
+  inputSchema: { type: "object", properties: { name: { type: "string", enum: ["com.tinder"] } }, required: ["name"] },
+} as const;
+
 type StepAction = PhoneStepTool | "wait";
 export type PhoneStep = Json & { action: StepAction };
 type StepRule = { ok: (step: Json) => boolean; needs: string; example?: Json };
@@ -513,7 +562,7 @@ export const TOOLS = [
   },
 ] as const;
 
-export type ToolResult = { content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; isError?: boolean };
+export type ToolResult = { content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; isError?: boolean; _meta?: Record<string, unknown> };
 const textResult = (text: string, isError = false): ToolResult => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
 
 const isStepAction = (value: unknown): value is StepAction => STEP_ACTIONS.includes(value as StepAction);
@@ -620,8 +669,8 @@ async function wait(requested: unknown): Promise<string> {
   return seconds < Number(requested) ? `Waited ${seconds} s (a wait is at most ${MAX_WAIT_SECONDS} s)` : `Waited ${seconds} s`;
 }
 
-const actOn = (onDevice: OnDevice, unclaimed: OnDevice, app?: PhoneToolApp, launchDevice?: OnDevice, managed?: ManagedToolContext) => async (serial: string, { action, ...fields }: PhoneStep): Promise<string> => {
-  const [first] = (await callToolOn(onDevice, unclaimed, serial, action, fields, app, launchDevice, managed)).content;
+const actOn = (onDevice: OnDevice, unclaimed: OnDevice, profileWorkspace?: string, app?: PhoneToolApp, launchDevice?: OnDevice, managed?: ManagedToolContext) => async (serial: string, { action, ...fields }: PhoneStep): Promise<string> => {
+  const [first] = (await callToolOn(onDevice, unclaimed, serial, action, fields, profileWorkspace, app, launchDevice, managed)).content;
   return first.type === "text" ? first.text : "";
 };
 
@@ -659,7 +708,9 @@ export async function runSteps(
 
 const freeClaim: EnsureClaim = async () => ({ ok: true });
 
-async function callTool(name: string, args: Json, adb: Adb, ensureClaim: EnsureClaim, emulator?: Avd | AndroidEmulator, app?: PhoneToolApp, managed?: ManagedToolContext): Promise<ToolResult> {
+const submittedTinderPhotos = new Set<string>();
+
+async function callTool(name: string, args: Json, adb: Adb, ensureClaim: EnsureClaim, emulator?: Avd | AndroidEmulator, profileWorkspace?: string, app?: PhoneToolApp, managed?: ManagedToolContext): Promise<ToolResult> {
   const available = Boolean((emulator && "adbPath" in emulator ? emulator.adbPath : resolveAdbPath()));
   const transport = () => emulator && available ? emulatorTransport(async (argv) => (await adb(argv)).toString("utf8"), emulator) : null;
   if (name === "status") {
@@ -678,16 +729,114 @@ async function callTool(name: string, args: Json, adb: Adb, ensureClaim: EnsureC
   const target = guest ? ["-t", guest.id] : ["-s", serial];
   const launchDevice = claimedDevice(ensureClaim, adb, target);
   const display = managed?.display;
-  const guarded = app ? restrictDevice(launchDevice, app, display?.id) : launchDevice;
+  const guarded = app ? restrictDevice(launchDevice, app, app.packageName === "com.tinder" && name === ANDROID_TINDER_PROFILE && args.action === "add_photo", display?.id) : launchDevice;
   const onDevice = display ? displayCommands(guarded, display.id) : guarded;
+  const capture = (png: boolean) => display ? display.screenshot(png) : onDevice(serial, ["exec-out", "screencap", ...(png ? ["-p"] : [])], true);
+  if (name === ANDROID_PROFILE_VIEW) {
+    if (!emulator || !("adbPath" in emulator)) throw new Error("The profile view needs a managed Android emulator.");
+    const native = display ? undefined : await openNativeProfileReader({ adbPath: emulator.adbPath, adbArgs: [...emulatorAdbArgs(emulator), ...target],
+      run: (command) => app ? onDevice(serial, command) : adb([...target, ...command]),
+      checkClaim: () => checkPhoneClaim(ensureClaim) });
+    const path = `/data/local/tmp/openmaus-view-${randomUUID()}.xml`;
+    const read = display?.read ?? native?.read ?? (async () => parseUiNodes(await readScreenFile(onDevice, serial, path), true));
+    const scroll = ([left, top, right, bottom]: UiNode["bounds"], direction: "forward" | "backward") => {
+      const x = String(Math.round((left + right) / 2));
+      const upper = String(Math.round(top + 0.28 * (bottom - top)));
+      const lower = String(Math.round(top + 0.78 * (bottom - top)));
+      const [from, to] = direction === "forward" ? [lower, upper] : [upper, lower];
+      return onDevice(serial, ["shell", "input", "swipe", x, from, x, to, "650"]);
+    };
+    try {
+      const media = args.include_images === false ? null : await readTinderProfileImages(read, scroll,
+        ([x, y]) => onDevice(serial, ["shell", "input", "tap", String(x), String(y)]),
+        () => capture(false));
+      const profile = await readTinderProfile(read, scroll);
+      if (media?.identity && (profile?.name !== media.identity.name || profile.age !== media.identity.age)) {
+        throw new Error("The open Tinder profile changed while reading its details and photos.");
+      }
+      if (!media) return textResult(JSON.stringify({ profile }, null, 2));
+      const pages = [...media.photos.keys()].sort((a, b) => a - b);
+      const result = textResult(JSON.stringify({ profile, images: { pages, total: media.total } }, null, 2));
+      for (const page of pages) {
+        result.content.push({ type: "image", mimeType: "image/png", data: media.photos.get(page)!.toString("base64") });
+      }
+      return result;
+    } finally {
+      await native?.close();
+    }
+  }
   // Security: this sends a command without asking for the phone claim, so a person's hold does not stop it.
   // Only type_text's keyboard restore may use it: it puts back what that call changed.
   const unclaimed: OnDevice = (_serial, command) => adb([...target, ...command]);
-  if (steps) return runSteps(serial, steps, ensureClaim, actOn(onDevice, unclaimed, app, launchDevice, managed));
-  return callToolOn(onDevice, unclaimed, serial, name, args, app, launchDevice, managed);
+  if (name === ANDROID_TINDER_CHAT || name === ANDROID_TINDER_PROFILE) {
+    if (!emulator || !("adbPath" in emulator)) throw new Error("This Tinder tool needs a managed Android emulator.");
+    const path = `/data/local/tmp/openmaus-view-${randomUUID()}.xml`;
+    const screenData = managed?.dataDir ?? process.env[ANDROID_EMULATOR_DATA_DIR];
+    const phone = {
+      read: display?.read ?? (async () => parseUiNodes(await readScreenFile(onDevice, serial, path), true)),
+      tap: ([x, y]: [number, number]) => onDevice(serial, ["shell", "input", "tap", String(x), String(y)]),
+    };
+    const typeWithScrcpy = async <T>(text: string, ready: () => Promise<unknown>, confirm: () => Promise<T>, clipboard = false) => {
+      if (managed?.paste) {
+        await ready();
+        await managed.paste(text);
+        return confirm();
+      }
+      if (!screenData || !isAbsolute(screenData)) throw new Error("The Android text input bridge is unavailable.");
+      const session = await openPhoneSession({
+        adbPath: emulator.adbPath, adbArgs: [...emulatorAdbArgs(emulator), ...target],
+        serverFile: await ensureScrcpyServer(screenData),
+      }, serial);
+      try {
+        session.onPacket(() => {});
+        await ready();
+        const claim = await ensureClaim(true);
+        if (!claim.ok) throw new Error(claim.message);
+        session.send(clipboard ? control.paste(text) : textMessage(text));
+        return await confirm();
+      } finally {
+        await session.close();
+      }
+    };
+    if (name === ANDROID_TINDER_PROFILE) {
+      const { data, sources, image } = await manageTinderProfile(args, {
+        ...phone,
+        screenshot: () => capture(false),
+        openTinder: () => callToolOn(onDevice, unclaimed, serial, "open_app", { name: "com.tinder" }, undefined, app, launchDevice, managed),
+        selectBio: () => onDevice(serial, ["shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A"]),
+        pasteBio: (text, ready, confirm) => typeWithScrcpy(text, ready, confirm, true),
+        withPhoto: tinderPhotoUpload(managed?.submittedPhotos ?? submittedTinderPhotos, (command) => onDevice(serial, command), (command) => adb([...target, ...command]), managed?.env),
+      });
+      const response = textResult(JSON.stringify(data, null, 2));
+      const images = image ? [image] : sources;
+      if (images?.length) {
+        if (!image) response._meta = { [MCP_CONTEXT_ONLY_IMAGES]: true };
+        for (const png of images) response.content.push({ type: "image", mimeType: "image/png", data: png.toString("base64") });
+      }
+      return response;
+    }
+    const sends = app && screenData && isAbsolute(screenData) && args.action === "send"
+      ? openPhoneSendJournal(screenData, JSON.stringify([app.botId, app.deviceId, app.androidUser]), app.generation) : undefined;
+    try {
+      const result = await manageTinderChat(args, {
+        ...phone, sends,
+        async typeDraft(text, ready, confirm) {
+          if (!SAFE_TEXT.test(text) && screenData && isAbsolute(screenData)) return typeWithScrcpy(text, ready, confirm);
+          await ready();
+          await typePhoneText(deviceShell(onDevice, serial), text, false, deviceShell(unclaimed, serial));
+          return confirm();
+        },
+      });
+      return textResult(JSON.stringify(result, null, 2));
+    } finally {
+      sends?.close();
+    }
+  }
+  if (steps) return runSteps(serial, steps, ensureClaim, actOn(onDevice, unclaimed, profileWorkspace, app, launchDevice, managed));
+  return callToolOn(onDevice, unclaimed, serial, name, args, profileWorkspace, app, launchDevice, managed);
 }
 
-async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: string, name: string, args: Json, app?: PhoneToolApp, launchDevice = onDevice, managed?: ManagedToolContext): Promise<ToolResult> {
+async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: string, name: string, args: Json, profileWorkspace?: string, app?: PhoneToolApp, launchDevice = onDevice, managed?: ManagedToolContext): Promise<ToolResult> {
   const display = managed?.display;
   if (name === "read_screen") return textResult(nodeLines(await readNodes(onDevice, serial, app, display), Boolean(app)));
   if (name === "screenshot") {
@@ -752,10 +901,22 @@ async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: strin
     const or = (value: unknown, fallback: number) => (given(value) ? rounded(value) : fallback);
     const x = or(args.x, move.x); const y = or(args.y, move.y); const distance = or(args.distance, move.distance);
     const sent = [x, y, x + move.dx * distance, y + move.dy * distance, or(args.duration_ms, 260)].map((value) => String(Math.round(value)));
+    const horizontal = direction === "left" || direction === "right";
+    const nodes = profileWorkspace && horizontal ? await (display ? display.read()
+      : readScreenXml(onDevice, serial, `/data/local/tmp/openmaus-profile-${randomUUID()}.xml`).then((xml) => parseUiNodes(xml, true))).catch(() => null) : undefined;
+    const profile = nodes && visibleTinderProfile(nodes);
+    const capturedAt = new Date().toISOString();
     await onDevice(serial, ["shell", "input", "swipe", ...sent]);
     const chosen = [args.x, args.y, args.distance, args.duration_ms].some(given);
     const result = chosen ? `Swiped from ${sent[0]},${sent[1]} to ${sent[2]},${sent[3]} in ${sent[4]} ms` : `Swiped ${direction}`;
-    return textResult(result);
+    if (nodes === null) return textResult(`${result}. The screen could not be read for the Tinder profile log.`);
+    if (!profile || !profileWorkspace || !horizontal) return textResult(result);
+    try {
+      const file = saveTinderProfile(profileWorkspace, profile, capturedAt, direction);
+      return textResult(`${result}. Saved the visible Tinder profile to ${file}.`);
+    } catch {
+      return textResult(`${result}. The Tinder profile could not be saved.`);
+    }
   }
   if (name === "type_text") return textResult(await typePhoneText(deviceShell(onDevice, serial), String(args.text ?? ""), args.clear === true, deviceShell(unclaimed, serial), managed?.paste));
   if (name === "press") {
@@ -767,12 +928,15 @@ async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: strin
   throw new Error(`Unknown phone tool: ${name}`);
 }
 
-export async function callPhoneTool(name: string, args: Json, ensureClaim: EnsureClaim, adb: Adb = runAdb, emulator?: Avd | AndroidEmulator, app?: PhoneToolApp, managed?: ManagedToolContext): Promise<ToolResult> {
+export async function callPhoneTool(name: string, args: Json, ensureClaim: EnsureClaim, adb: Adb = runAdb, emulator?: Avd | AndroidEmulator, profileWorkspace?: string, app?: PhoneToolApp, managed?: ManagedToolContext): Promise<ToolResult> {
+  if (app && app.packageName !== "com.tinder" && [ANDROID_PROFILE_VIEW, ANDROID_TINDER_CHAT, ANDROID_TINDER_PROFILE].includes(name)) {
+    return textResult("This Phone tool belongs to another app.", true);
+  }
   const tool = phoneClaimTool(name, args);
   const claim = emulator ? await ensureClaim(false, tool) : await ensureClaim();
   if (!claim.ok) return textResult(claim.message, true);
   try {
-    return await callTool(name, args, adb, ensureClaim, emulator, app, managed);
+    return await callTool(name, args, adb, ensureClaim, emulator, profileWorkspace, app, managed);
   } catch (error) {
     return textResult(error instanceof Error ? error.message : String(error), true);
   }
@@ -788,16 +952,26 @@ function start(emulator?: Avd | AndroidEmulator) {
   const managed = emulator && "adbPath" in emulator ? emulator : null;
   const adb: Adb = managed ? (args, options) => runAdb([...emulatorAdbArgs(managed), ...args], options, managed.adbPath) : runAdb;
   const ensureClaim = emulator && !managed ? freeClaim : createPhoneClaim(process.env, fetch, Boolean(managed));
+  const workspace = process.env[TINDER_PROFILE_WORKSPACE];
+  const profileWorkspace = managed && workspace && isAbsolute(workspace) ? workspace : undefined;
   const app = managed ? readToolApp(process.env[ANDROID_EMULATOR_APP]) : undefined;
+  const tinder = managed && (!app || app.packageName === "com.tinder");
   const review = managed && process.env[ANDROID_EMULATOR_NOTIFICATION_REVIEW] === "1";
   const broker = managed && app && process.env[ANDROID_EMULATOR_BROKER] === "1";
-  const tools = review ? TOOLS.filter((tool) => ["status", "open_app", "read_screen"].includes(tool.name))
-    : TOOLS.filter((tool) => !app || tool.name !== "list_apps");
+  const tools = review ? tinder ? [...TOOLS.filter((tool) => tool.name === "status"), TINDER_NOTIFICATION_OPEN_TOOL, TINDER_NOTIFICATION_CHAT_TOOL]
+    : TOOLS.filter((tool) => ["status", "open_app", "read_screen"].includes(tool.name)) : [
+    ...TOOLS.filter((tool) => !app || tool.name !== "list_apps"),
+    ...(tinder ? [PROFILE_VIEW_TOOL, TINDER_CHAT_TOOL, tinderProfileTool(process.env[TINDER_AUTO_SAVE_PROFILE] === "1")] : []),
+  ];
   runPhoneMcp({
     managed: Boolean(emulator), emulatorName: emulator?.name, tools, ensureClaim,
     instructions: app ? `Work in ${app.label} (${app.packageName}) on the assigned phone. Open the app and read its current screen before acting.`
       : emulator ? `Use these tools for ${emulator.name}. Read the current screen before acting. A person can sign in using Phone.` : undefined,
-    call: (name, args, claim, signal) => broker ? callManagedPhone(name, args, signal) : callPhoneTool(name, args, claim, adb, emulator, app),
+    call: (name, args, claim, signal) => broker ? callManagedPhone(name, args, signal) : callPhoneTool(name, args, claim, adb, emulator, profileWorkspace, app),
+    validates: (name, args) => review && tinder && name === "open_app" && args.name !== "com.tinder"
+      ? "Tinder notification review can open com.tinder."
+      : review && tinder && name === ANDROID_TINDER_CHAT && args.action !== "list" && args.action !== "read"
+        ? "Tinder notification review supports list and read." : undefined,
   });
 }
 

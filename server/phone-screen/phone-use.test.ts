@@ -81,7 +81,7 @@ async function setup(virtual = false, maxVirtualDisplays?: number) {
         if (!turn) return json(res, 403, {});
         await host.internal({ method, path: url.pathname, res, json, turn, requireActive() {},
           signal: new AbortController().signal, readBody: () => readBody(req),
-          personTurn: req.headers["x-person-turn"] === "yes" });
+          imagesOnMessage: () => [], imagesForTurn: () => [], personTurn: req.headers["x-person-turn"] === "yes" });
       } else if (!await dispatchRoutes(host.routes, { req, res, url, path: url.pathname, method, json, readBody, auth: { kind: "loopback", scopes: ["admin", "client"] } })) {
         json(res, 404, {});
       }
@@ -391,8 +391,9 @@ it("scopes the managed proxy's launch, observations and input to the assigned pa
     );
     return Buffer.from("");
   });
-  const call = (name: string, args: Record<string, unknown>) => callPhoneTool(name, args, claim, adb, emulator, app);
+  const call = (name: string, args: Record<string, unknown>) => callPhoneTool(name, args, claim, adb, emulator, undefined, app);
   expect((await call("open_app", { name: "com.example.second" })).isError).toBe(true);
+  expect((await call("tinder_chat", { action: "list" })).isError).toBe(true);
   const screen = JSON.stringify((await call("read_screen", {})).content);
   expect(screen).toContain("First inbox");
   expect(screen).not.toContain("Second app");

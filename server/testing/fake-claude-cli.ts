@@ -759,19 +759,21 @@ const { spawn } = require("node:child_process");
 const { command, args, env, request } = JSON.parse(process.argv[1]);
 const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
 let buffer = "";
+let replied = false;
 child.stdout.on("data", (chunk) => {
   buffer += chunk;
   for (const line of buffer.split("\\n").slice(0, -1)) {
     let reply;
     try { reply = JSON.parse(line); } catch { continue; }
     if (reply.id !== request.id) continue;
+    replied = true;
     process.stdout.write(JSON.stringify(reply) + "\\n");
     child.kill();
-    process.exit(0);
+    return;
   }
   buffer = buffer.slice(buffer.lastIndexOf("\\n") + 1);
 });
-child.on("exit", () => process.exit(1));
+child.on("exit", () => { if (!replied) process.exitCode = 1; });
 child.stdin.write(JSON.stringify(request) + "\\n");
 `;
 
@@ -805,13 +807,12 @@ const mcpToolCall = (serverName: string, name: string, input: Record<string, unk
     ?.mcpServers?.[serverName];
   if (!server?.command && !server?.url) return { ok: false, content: `no ${serverName} MCP server was launched for this turn` };
   const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: input } };
+  const options = { encoding: "utf8" as const, timeout: 120_000, maxBuffer: 12 * 1024 * 1024 };
   const ran = server.url
-    ? spawnSync(process.execPath, ["-e", MCP_HTTP_CALL_PROGRAM, JSON.stringify({ url: server.url, headers: server.headers ?? {}, name, input })], { encoding: "utf8", timeout: 120_000 })
-    : spawnSync(process.execPath, ["-e", MCP_CALL_PROGRAM, JSON.stringify({ command: server.command, args: server.args ?? [], env: server.env ?? {}, request })], {
-      encoding: "utf8", timeout: 120_000,
-    });
+    ? spawnSync(process.execPath, ["-e", MCP_HTTP_CALL_PROGRAM, JSON.stringify({ url: server.url, headers: server.headers ?? {}, name, input })], options)
+    : spawnSync(process.execPath, ["-e", MCP_CALL_PROGRAM, JSON.stringify({ command: server.command, args: server.args ?? [], env: server.env ?? {}, request })], options);
   let reply: { result?: { isError?: boolean; content?: unknown }; error?: { message?: string } } = {};
-  try { reply = JSON.parse(ran.stdout.trim().split("\n")[0] ?? ""); } catch { reply = { error: { message: ran.stderr || "no answer" } }; }
+  try { reply = JSON.parse(ran.stdout.trim().split("\n")[0] ?? ""); } catch { reply = { error: { message: ran.stderr || ran.error?.message || "no answer" } }; }
   return { ok: !reply.error && !reply.result?.isError, content: reply.result?.content ?? reply.error?.message ?? "" };
 };
 

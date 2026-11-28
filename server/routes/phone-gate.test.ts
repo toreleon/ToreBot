@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ANDROID_EMULATOR_CLAIM } from "../../shared/android-emulator.ts";
+import { ANDROID_EMULATOR_CLAIM, ANDROID_TINDER_PROFILE } from "../../shared/android-emulator.ts";
 import { createPhoneHold } from "../phone-screen/hold.ts";
 import { TurnResources, type TurnOwner } from "../turn-resources.ts";
 import { createPhoneGate } from "./phone-gate.ts";
@@ -250,7 +250,7 @@ describe("automatic handoff on the Android emulator", () => {
     expect(resources.free(EMULATOR)).toBe(true);
   });
 
-  it.each(["read_screen", "screenshot", "open_app"])("hands control back in time for %s and its commands", async (tool) => {
+  it.each(["read_screen", "screenshot", "open_app", "view_profile", "tinder_chat", ANDROID_TINDER_PROFILE])("hands control back in time for %s and its commands", async (tool) => {
     const { hold, claim, resources } = phone({ automaticHandoff: true });
     const personTurn = turn("a");
     hold.take();
@@ -258,6 +258,14 @@ describe("automatic handoff on the Android emulator", () => {
     expect(hold.held).toBe(false);
     expect(resources.holder(EMULATOR)).toBe(personTurn);
     expect(await claim(personTurn, { body: MID_CALL })).toEqual(CLAIMED);
+  });
+
+  it("keeps the person's hold when a background turn requests their profile", async () => {
+    const { hold, claim, resources } = phone({ automaticHandoff: true });
+    hold.take();
+    expect(await claim(turn("routine"), { body: { tool: ANDROID_TINDER_PROFILE } })).toMatchObject({ status: 403 });
+    expect(hold.held).toBe(true);
+    expect(resources.free(EMULATOR)).toBe(true);
   });
 
   it("keeps an interrupted call paused and asks for the current screen before a new tap", async () => {

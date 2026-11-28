@@ -25,6 +25,8 @@ export interface PhoneUseBinding {
   fallbackDeviceId?: string;
   account?: string;
   notificationChannels?: string[];
+  recordProfiles?: boolean;
+  autoSaveProfile?: boolean;
 }
 
 /** Local Android inventory and the app assigned to each bot ID. */

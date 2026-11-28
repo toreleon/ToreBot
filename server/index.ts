@@ -109,7 +109,7 @@ import { TeamComputers, teamComputerOwner, type TeamComputerRecord } from "./tea
 import { isEffortLevel, offeredEffortLevels, type AuthPairResponse, type CardAnswerer, type LoopbackSessionResponse, type SignedInSessionResponse, type PairResponse, type ResolvedSender, type ServerFrame, type SignInRequestCardData, type WireBot, type WireGroup, type WireTask } from "../shared/wire.ts";
 import { isPersistentQuestionCard } from "../shared/ask-question.ts";
 import { parseToolScope } from "../shared/tool-scope.ts";
-import { ANDROID_EMULATOR_CLAIM, ANDROID_EMULATOR_TOOL } from "../shared/android-emulator.ts";
+import { ANDROID_EMULATOR_CLAIM, ANDROID_EMULATOR_NOTIFICATION_REVIEW, ANDROID_EMULATOR_TOOL, ANDROID_TINDER_PROFILE_IMAGE } from "../shared/android-emulator.ts";
 import type { TeamComputersPayload } from "../shared/team-computer.ts";
 import { boatCreateRecoverySnapshot } from "./boat-create-idempotency.ts";
 import { boatDeletionSnapshot } from "./boat-delete-journal.ts";
@@ -7781,7 +7781,9 @@ async function beginTurn(
         if (bot.memoryEnabled !== false) beginMemoryTurn(teamHost.layer(bot.id, threadId), threadId); botBox.lend(bot.id, threadId, teamHost.layerDirs(bot.id, threadId)); teamFilesHost.beginTurn(bot.id, threadId);
       }
       const privateWorkspace = worksInWorkspace ? ensureTaskWorkspaceWithSkills(bot.id, threadId, skillsHost.turnImports(bot, threadId, instance)) : undefined;
-      const skillInstructions = renderSkillInstructions(selectedSkills, {
+      const profileSkills = integrations.androidEmulator && androidScreens.tinderBound(bot.id) && integrations.androidEmulator.env?.[ANDROID_EMULATOR_NOTIFICATION_REVIEW] !== "1"
+        ? selectBundledSkills(providerText, ["tinderProfile"], skills) : [];
+      const skillInstructions = renderSkillInstructions(mergeSkills(selectedSkills, profileSkills), {
         includeRoot: worksInWorkspace,
       });
       const packagePlaybooks = installedPlaybookInstructions(providerText, bot.playbooks);
@@ -9660,6 +9662,7 @@ async function runClaimedGroupMemberTurn(
     const custom = { ...await mcpServersHost.prepare(bot).then(() => teamConnections.turnMcp(bot, threadId, internalGeneration)), ...lentMcp.mounts(bot, { botId: bot.id, threadId, generation: internalGeneration }) }; attachCustomMcp(integrations, custom, cfg, { botId: bot.id, threadId }, teamConnections.mcpServerApps(bot, { servers: custom, bridged: Boolean(integrations.composio), blocked: (slug) => managedPolicy.appsConnectRefusal([slug]) })); Object.assign(integrations, chatAppsMcp.turnMounts(custom, bot.toolScope));
     androidScreens.attachEmulator(integrations, bot.id, threadId, internalGeneration);
   }
+  const profileSkills = integrations.androidEmulator && androidScreens.tinderBound(bot.id) ? selectBundledSkills(latestUser?.text ?? "", ["tinderProfile"], skills) : [];
   // An interrupt during connected-app setup must still stop the queued room operation before it starts a process.
   if (isCancelled?.()) return false;
   // Re-check right before the synchronous claim, so one bot can never own two provider processes.
@@ -10025,7 +10028,7 @@ async function runClaimedGroupMemberTurn(
     { id: "team-memory", label: "Team memory", text: teamMemory.systemPrompt(bot.section) + (integrations.agents ? TEAM_MEMORY_PROMPT : "") },
     { id: "memory-rules", label: "How memory works", text: memoryRulesPrompt(teamHost.layer(bot.id, threadId), roomMemoryOpts) }, { id: "memory", label: "Memory", text: roomMemory ? `\n${roomMemory.trim()}` : "" },
     { id: "skills", label: "Skills index", text: workspace ? skillsHost.skillsIndex(bot, threadId, instance, cwd ?? null) : "" },
-    { id: "skill-instructions", label: "Skill instructions", text: renderSkillInstructions(selectedSkills, { includeRoot: Boolean(workspace) }) },
+    { id: "skill-instructions", label: "Skill instructions", text: renderSkillInstructions(mergeSkills(selectedSkills, profileSkills), { includeRoot: Boolean(workspace) }) },
     { id: "playbooks", label: "Playbooks", text: installedPlaybookInstructions(text, bot.playbooks) },
   ], integrations.agents, { rules: cfg.everyBotRules, pagesOff: (store.bot(bot.id) ?? bot).toolsOff?.includes("pages") });
 
@@ -12732,7 +12735,7 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         ? "device" : isLentMcpPath(path) ? "lent"
         : path === "/api/internal/phone/claim"
         ? "phone"
-        : path === ANDROID_EMULATOR_CLAIM || path === ANDROID_EMULATOR_TOOL ? "androidEmulator"
+        : path === ANDROID_EMULATOR_CLAIM || path === ANDROID_EMULATOR_TOOL || path === ANDROID_TINDER_PROFILE_IMAGE ? "androidEmulator"
         : path.startsWith("/api/internal/connectors/")
         ? "connectors"
         : path === "/api/internal/computer-control" || path === "/api/internal/computer/mcp" || path === COMPUTER_JOURNAL_PATH
@@ -12968,8 +12971,13 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (method === "POST" && path === PHONE_INTERNAL_MCP_PATH) {
         return json(res, 200, { result: await phones.handle(await readInternalBody(), internalCapability, requireActiveInternalCapability) });
       }
-      if (await androidScreens.internal({ method, path, res, json, turn: internalCapability, requireActive: requireActiveInternalCapability, readBody: readInternalBody, signal: callSignal,
+      if (await androidScreens.internal({ method, path, res, json, turn: internalCapability, authorization: req.headers.authorization, requireActive: requireActiveInternalCapability, readBody: readInternalBody, signal: callSignal,
         personTurn: requiredCapabilityKind === "androidEmulator" && turnOrigin(internalCapability).kind === "user",
+        imagesForTurn: () => {
+          const turnId = liveTurnByThread.get(internalCapability.threadId);
+          return turnId ? turnAttachmentsByTurn.get(turnAttachmentKey(internalCapability.threadId, turnId)) ?? [] : [];
+        },
+        imagesOnMessage: (id) => store.messagesFor(internalCapability.threadId).find((message) => message.id === id)?.attachments ?? [],
       }) !== PASS) return;
       // Off: a 404 like a route that never existed. On: a turn sees only the computers of the person it provably acts for.
       if (method === "GET" && path === "/api/internal/shared-computers" && botLending()) {

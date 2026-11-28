@@ -3,6 +3,8 @@ export interface McpImageContent {
   mimeType: string;
 }
 
+export const MCP_CONTEXT_ONLY_IMAGES = "openmausbot/context-only-images";
+
 const asMcpImage = (c: unknown): McpImageContent | null =>
   !!c &&
   typeof c === "object" &&
@@ -28,6 +30,7 @@ const asAnthropicImage = (c: unknown): McpImageContent | null => {
 const asImageBlock = (c: unknown): McpImageContent | null => asMcpImage(c) ?? asAnthropicImage(c);
 
 export function extractMcpImages(value: unknown): McpImageContent[] {
+  if ((value as { _meta?: Record<string, unknown> } | null)?._meta?.[MCP_CONTEXT_ONLY_IMAGES] === true) return [];
   const arr = Array.isArray(value)
     ? value
     : Array.isArray((value as { content?: unknown } | null)?.content)

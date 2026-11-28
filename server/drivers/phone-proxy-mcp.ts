@@ -12,6 +12,7 @@ type PhoneMcpRuntime = {
   tools: readonly Tool[];
   ensureClaim: EnsureClaim;
   call(name: string, args: Json, claim: EnsureClaim, signal?: AbortSignal): Promise<unknown>;
+  validates(name: string, args: Json): string | undefined;
 };
 
 const send = (message: Json) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -43,6 +44,8 @@ export function runPhoneMcp(runtime: PhoneMcpRuntime) {
       const name = String(params.name ?? "");
       if (!tools.some((tool) => tool.name === name)) return phoneRpcError(id, -32602, `Unknown tool: ${name}`);
       const args = (params.arguments ?? {}) as Json;
+      const problem = runtime.validates(name, args);
+      if (problem) return phoneRpcError(id, -32602, problem);
       const exclusive = runtime.managed && name !== "status";
       if (exclusiveCallRunning || (exclusive && activeCalls > 0)) {
         return ok(id, { isError: true, content: [{ type: "text", text: "A Phone tool call is in progress. Wait for it to finish." }] });

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 
-import { ANDROID_EMULATOR_CLAIM, ANDROID_EMULATOR_ROUTE, type AndroidEmulatorScreen } from "../../shared/android-emulator.ts";
+import { ANDROID_EMULATOR_CLAIM, ANDROID_EMULATOR_ROUTE, ANDROID_TINDER_PROFILE, type AndroidEmulatorScreen } from "../../shared/android-emulator.ts";
 import type { PhoneUseAppState, PhoneUseBinding } from "../../shared/phone-use.ts";
 import { CONTROL_WAIT_MS } from "../control-client.ts";
 import { callPhoneTool, parseSteps, phoneClaimTool, runPhoneAdb, type EnsureClaim, type ToolResult } from "../drivers/phone-proxy.ts";
@@ -41,6 +41,7 @@ export function createPhoneUseDevices(deps: {
   const backups = new Map<string, string>();
   const switching = new Set<string>();
   const operations = new Set<string>();
+  const submitted = new Map<string, Set<string>>();
   const io = (deviceId: string) => devices.get(deviceId)!.io;
   const virtual = createVirtualPhoneUse({ ...deps, io, target: currentTarget });
   deps.upgrades.route((path) => deps.enabled() && ANDROID_EMULATOR_ROUTE.exec(path)?.[2] === "/stream");
@@ -261,13 +262,13 @@ export function createPhoneUseDevices(deps: {
   const shellFor = (guest: AndroidGuest) => (args: string[]) => guest.run(args).then((result) => result.toString("utf8"));
 
   async function tool(ctx: PhoneGateContext & { turn: TurnOwner & { botId: string } }, request: { name: string; args: Record<string, unknown> },
-      options: { review: boolean }): Promise<ToolResult> {
+      options: { review: boolean; env: NodeJS.ProcessEnv; profileWorkspace?: string }): Promise<ToolResult> {
     const { botId, generation, threadId } = ctx.turn;
     const target = currentTarget(botId);
     if (!target?.app) return refused("This bot has no assigned Phone app.");
     const { app, emulator } = target;
     const { name, args } = request;
-    const problem = phoneToolRefusal(name, options.review);
+    const problem = phoneToolRefusal(name, args, app, options.review);
     if (problem) return refused(problem);
     const device = state(target);
     const scopedApp: PhoneToolApp = { ...app, deviceId: target.deviceId, botId, generation };
@@ -310,9 +311,16 @@ export function createPhoneUseDevices(deps: {
       };
       const runtime = phoneToolRuntime({ emulator, guest, app: scopedApp, io: device.io, signal: ctx.signal,
         serverFile: deps.serverFile ?? (() => ensureScrcpyServer(deps.dataDir)), session: view?.session, displayId,
+        photoPicker: app.packageName === "com.tinder" && name === ANDROID_TINDER_PROFILE && args.action === "add_photo",
         async check() { const read = await ensure(true); if (!read.ok) throw new Error(read.message); },
       });
-      return await callPhoneTool(name, args, ensure, guest.adb, emulator, scopedApp, runtime);
+      const photos = name === ANDROID_TINDER_PROFILE ? submitted.get(call) ?? new Set<string>() : undefined;
+      if (photos && !submitted.has(call)) {
+        if (submitted.size === 128) submitted.delete(submitted.keys().next().value!);
+        submitted.set(call, photos);
+      }
+      return await callPhoneTool(name, args, ensure, guest.adb, emulator, options.profileWorkspace, scopedApp,
+        { dataDir: deps.dataDir, ...runtime, env: options.env, submittedPhotos: photos });
     } catch (error) {
       return refused(error instanceof Error ? error.message : String(error));
     } finally {

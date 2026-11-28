@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PHONE_STEP_TOOLS } from "../../shared/phone-steps.ts";
@@ -13,6 +14,250 @@ import { createPhoneHold } from "../phone-screen/hold.ts";
 import { createPhoneGate } from "../routes/phone-gate.ts";
 import { TurnResources } from "../turn-resources.ts";
 import { TOOLS, callPhoneTool, createPhoneClaim, findPackages, launchTarget, parseDevices, parseLaunchablePackages, parseSteps, parseUiNodes, runSteps, typePhoneText, type PhoneStep } from "./phone-proxy.ts";
+
+describe("Tinder profile tools", () => {
+  const emulator = { name: "MausBot_Swipe_Test", serial: "emulator-5582", adbPath: process.execPath, port: 15038 };
+  let workspace: string;
+  beforeEach(() => { workspace = mkdtempSync(join(tmpdir(), "omb-tinder-swipe-")); });
+  afterEach(() => rmSync(workspace, { recursive: true, force: true }));
+
+  const field = (id: string, text: string, app = "com.tinder", attributes = "") =>
+    `<node package="${app}" resource-id="com.tinder:id/${id}" text="${text}" bounds="[20,100][250,300]" ${attributes} />`;
+  const branch = (id: string, children: string, bounds = "[0,0][1080,2400]", attributes = "") =>
+    `<node package="com.tinder" resource-id="${id ? `com.tinder:id/${id}` : ""}" bounds="${bounds}" ${attributes}>${children}</node>`;
+  const card = (name: string, app = "com.tinder") => [
+    field("recs_card_user_headline_name", name, app),
+    field("recs_card_user_headline_age", "31", app),
+    field("distanceAwayText", "4 km away", app),
+    field("bio_variant2_bio_text", "Example bio &amp; hobbies", app),
+    field("message_body", "A private chat", app),
+    field("bio_element", "A masked value", app, 'password="true"'),
+  ].join("");
+
+  function phone(screens: string[], refuseSwipe = false, initial = 0, screenshot?: (index: number) => Buffer) {
+    let current = initial;
+    const adb = vi.fn(async (args: string[]) => {
+      const command = args.join(" ");
+      if (command === "devices -l") return Buffer.from("emulator-5582 device model:Pixel_8 transport_id:8");
+      if (command.includes("getprop ro.boot.qemu.avd_name")) return Buffer.from("MausBot_Swipe_Test\n1\n");
+      if (command.endsWith("wm size")) return Buffer.from("Physical size: 1080x2400");
+      if (command.includes("uiautomator dump")) return Buffer.from(`<?xml version="1.0"?><hierarchy>${screens[current] ?? ""}</hierarchy>`);
+      if (command.endsWith("exec-out screencap") && screenshot) return screenshot(current);
+      if (args.includes("tap")) {
+        const x = Number(args[args.indexOf("tap") + 1]);
+        current = Math.max(0, Math.min(screens.length - 1, current + (x < 120 ? -1 : 1)));
+      }
+      if (command.includes("input swipe")) {
+        if (refuseSwipe) throw new Error("Emulator disconnected");
+        const [, startX, startY, endX, endY] = args.slice(args.indexOf("swipe"));
+        const direction = startX === endX && Number(endY) > Number(startY) ? -1 : 1;
+        current = Math.max(0, Math.min(screens.length - 1, current + direction));
+      }
+      return Buffer.alloc(0);
+    });
+    const use = (tool: string, args: Record<string, unknown>, save = true) => callPhoneTool(
+      tool, args, async () => ({ ok: true }), adb, emulator, save ? workspace : undefined,
+    );
+    return { use, adb, file: join(workspace, "tinder-profiles.jsonl") };
+  }
+
+  it("saves the prior visible card for single and batched horizontal swipes", async () => {
+    const { use, file } = phone([card("Fixture A"), card("Fixture B"), card("Fixture C")]);
+    expect((await use("swipe", { direction: "left" })).content[0]).toMatchObject({ text: expect.stringContaining("Saved the visible Tinder profile") });
+    expect((await use("batch", { steps: [{ action: "swipe", direction: "right" }] })).isError).toBeUndefined();
+    const rows = readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(rows).toEqual([
+      { capturedAt: expect.any(String), swipe: "left", name: "Fixture A", age: 31, distance: "4 km away", bio: "Example bio & hobbies" },
+      { capturedAt: expect.any(String), swipe: "right", name: "Fixture B", age: 31, distance: "4 km away", bio: "Example bio & hobbies" },
+    ]);
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("saves the full-size card and its distance when Tinder exposes the preloaded card too", async () => {
+    const overlay = (bounds: string, name: string, age: string, distance: string) =>
+      `<node package="com.tinder" resource-id="com.tinder:id/tappy_overlay_view" bounds="${bounds}"><node package="com.tinder" bounds="${bounds}">
+        ${field("recs_card_user_headline_name", name)}${field("recs_card_user_headline_age", age)}${field("text", distance)}
+      </node></node>`;
+    const { use, file } = phone([
+      overlay("[27,55][1053,2135]", "Preloaded fixture", "41", "20 km away") +
+      overlay("[0,0][1080,2190]", "Front fixture", "29", "4 km away"),
+    ]);
+    await use("swipe", { direction: "left" });
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      capturedAt: expect.any(String), swipe: "left", name: "Front fixture", age: 29, distance: "4 km away",
+    });
+  });
+
+  it("leaves the file absent for scrolls, non-profile screens and recording turned off", async () => {
+    const { use, adb, file } = phone([card("Fixture A"), card("Fixture B", "com.example"), field("message_body", "A private chat"), card("Fixture C")]);
+    await use("swipe", { direction: "up" });
+    expect(adb.mock.calls.some(([call]) => call.includes("uiautomator"))).toBe(false);
+    await use("swipe", { direction: "left" });
+    await use("swipe", { direction: "left" });
+    await use("swipe", { direction: "right" }, false);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("does not record a swipe that failed", async () => {
+    const { use, file } = phone([card("Fixture A")], true);
+    expect((await use("swipe", { direction: "left" })).isError).toBe(true);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("views the open profile's visible sections without writing a record or sending input", async () => {
+    const section = (title: string, values: string, heading = "title") => branch("", field(heading, title) + values);
+    const details = branch("user_rec_sparks_profile",
+      branch("profile_header", field("recs_card_user_headline_name", "Open fixture") + field("recs_card_user_headline_age", "31")) +
+      branch("sparksProfileDetailScrollView", branch("cards", [
+        section("Looking for", field("description", "Long-term partner")),
+        section("About Me", field("description", "Gardening &amp; baking&#10;And hiking.") +
+          '<node package="com.tinder" resource-id="com.tinder:id/description" text="Off-screen text" bounds="[20,2500][250,2600]" />',
+        "infoViewTitle"),
+        section("Essentials", field("description", "4 km away") + field("description", "English"), "expandableViewTitle"),
+        section("Lifestyle", field("title", "Pets") + field("description", "Dog"), "expandableViewTitle"),
+        section("Basics", field("title", "Education") + field("description", "In college"), "expandableViewTitle"),
+        section("Interests", '<node package="com.tinder" resource-id="label" text="Reading" bounds="[20,100][250,300]" />' +
+          field("passion_value", "Cooking") + field("description", "Private input", "com.tinder", 'password="true"')),
+      ].join(""))));
+    const { use, adb, file } = phone([details + card("Preloaded fixture")]);
+    const result = await use("view_profile", { include_images: false });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.type === "text" && JSON.parse(result.content[0].text)).toEqual({ profile: {
+      name: "Open fixture", age: 31, lookingFor: "Long-term partner", aboutMe: "Gardening & baking\nAnd hiking.",
+      essentials: [{ label: null, value: "4 km away" }, { label: null, value: "English" }],
+      lifestyle: [{ label: "Pets", value: "Dog" }], basics: [{ label: "Education", value: "In college" }],
+      interests: ["Reading", "Cooking"],
+    } });
+    expect(adb.mock.calls.map(([command]) => command.join(" "))).toEqual([
+      "devices -l", "-t 8 shell getprop ro.boot.qemu.avd_name && getprop sys.boot_completed",
+      "-t 8 shell pm path org.openmausbot.uireader",
+      expect.stringMatching(/^-t 8 shell rm -f .*uiautomator dump /),
+    ]);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("returns a null view for a Discovery card, and null fields for unavailable sections in an open profile", async () => {
+    const discovery = phone([card("Discovery fixture")]);
+    expect((await discovery.use("view_profile", { include_images: false })).content).toEqual([{ type: "text", text: '{\n  "profile": null\n}' }]);
+    const open = phone([branch("user_rec_sparks_profile", branch("profile_header", field("recs_card_user_headline_name", "Open fixture")))]);
+    const result = await open.use("view_profile", { include_images: false });
+    expect(result.content[0]?.type === "text" && JSON.parse(result.content[0].text)).toEqual({ profile: {
+      name: "Open fixture", age: null, lookingFor: null, aboutMe: null, essentials: null, lifestyle: null, basics: null, interests: null,
+    } });
+  });
+
+  it("reads visible sections of an open profile when its header has scrolled out of view", async () => {
+    const details = branch("user_rec_sparks_profile", branch("sparksProfileDetailScrollView",
+      branch("cards", branch("", field("title", "Interests") + field("passion_value", "Hiking")))));
+    const { use } = phone([details + card("Preloaded fixture")]);
+    const result = await use("view_profile", { include_images: false });
+    expect(result.content[0]?.type === "text" && JSON.parse(result.content[0].text)).toEqual({ profile: {
+      name: null, age: null, lookingFor: null, aboutMe: null, essentials: null, lifestyle: null, basics: null, interests: ["Hiking"],
+    } });
+  });
+
+  const scrollableProfile = (sections: string, name = "Open fixture") => branch("user_rec_sparks_profile",
+    branch("profile_header", field("recs_card_user_headline_name", name) + field("recs_card_user_headline_age", "31")) +
+    branch("sparksProfileDetailScrollView", branch("cards", sections), undefined, 'scrollable="true"'));
+  const section = (title: string, values: string, heading = "expandableViewTitle", fullyVisible = true) =>
+    branch("", field(heading, title) + values, fullyVisible ? "[0,20][1080,1500]" : undefined);
+  const row = (label: string | null, value: string) => branch("infoItemViewContainer",
+    (label === null ? "" : field("title", label)) + field("description", value));
+
+  it.each([0, 2])("reads the whole profile from viewport %s with overlapping sections", async (initial) => {
+    const intro = section("Looking For", field("description", "Long-term partner"), "title") +
+      section("About Me", field("description", "Weekend hikes"), "infoViewTitle");
+    const middle = section("Essentials", row(null, "4 km away")) + section("Lifestyle", row("Pets", "Dog")) +
+      section("Basics", row(null, "In college"), "expandableViewTitle", false);
+    const end = section("Basics", row("Education", "In college") + row("Communication", "In person")) +
+      section("Interests", branch("chipGroup", branch("root", field("title", "Reading")) +
+        branch("root", field("title", "Cooking"))), "multiSelectionTitle");
+    const { use, adb, file } = phone([intro, middle, end].map((cards) => scrollableProfile(cards) + card("Preloaded fixture")), false, initial);
+
+    const result = await use("view_profile", { include_images: false });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.type === "text" && JSON.parse(result.content[0].text)).toEqual({ profile: {
+      name: "Open fixture", age: 31, lookingFor: "Long-term partner", aboutMe: "Weekend hikes",
+      essentials: [{ label: null, value: "4 km away" }], lifestyle: [{ label: "Pets", value: "Dog" }],
+      basics: [{ label: "Education", value: "In college" }, { label: "Communication", value: "In person" }],
+      interests: ["Reading", "Cooking"],
+    } });
+    const scrolls = adb.mock.calls.map(([args]) => args.join(" ")).filter((command) => command.includes("input swipe"));
+    expect(scrolls).toEqual(Array<string>(2).fill(initial === 0
+      ? "-t 8 shell input swipe 540 1872 540 672 650" : "-t 8 shell input swipe 540 672 540 1872 650"));
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("stops reading when the open profile changes", async () => {
+    const intro = section("About Me", field("description", "Weekend hikes"), "infoViewTitle");
+    const { use, adb } = phone([scrollableProfile(intro), scrollableProfile(intro, "Other fixture")]);
+    const result = await use("view_profile", { include_images: false });
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: "The open Tinder profile changed while reading its details." }] });
+    expect(adb.mock.calls.filter(([args]) => args.includes("swipe"))).toHaveLength(1);
+  });
+
+  const photoBounds = "[20,100][220,350]";
+  const carouselProfile = (page: number, overlay = "") => branch("user_rec_sparks_profile",
+    branch("profile_header", field("recs_card_user_headline_name", "Open fixture") + field("recs_card_user_headline_age", "31")) +
+    branch("sparksProfileDetailScrollView", branch("cards", branch("", branch("pager",
+      branch("sparks_media_view", "", photoBounds) + overlay, photoBounds, `content-desc="Photo of Open fixture, ${page} of 3"`) +
+      branch("indicator", "", "[25,100][215,110]"))), "[0,100][256,400]"));
+
+  function screenshot(index: number) {
+    const raw = Buffer.alloc(16 + 256 * 400 * 4, 255);
+    raw.writeUInt32LE(256);
+    raw.writeUInt32LE(400, 4);
+    raw.writeUInt32LE(1, 8);
+    for (let y = 100; y < 350; y++) {
+      for (let x = 20; x < 220; x++) raw[16 + (y * 256 + x) * 4] = 40 + index;
+    }
+    return raw;
+  }
+
+  it("includes cropped images by default in page order when the carousel starts in the middle", async () => {
+    const { use, adb, file } = phone([1, 2, 3].map((page) => carouselProfile(page) + card("Preloaded fixture")), false, 1, screenshot);
+    const result = await use("view_profile", {});
+    expect(result.isError).toBeUndefined();
+    const [summary, ...photos] = result.content;
+    expect(summary?.type === "text" && JSON.parse(summary.text)).toMatchObject({
+      profile: { name: "Open fixture", age: 31 }, images: { pages: [1, 2, 3], total: 3 },
+    });
+    expect(photos).toHaveLength(3);
+    for (const [index, photo] of photos.entries()) {
+      expect(photo).toMatchObject({ type: "image", mimeType: "image/png" });
+      if (photo.type !== "image") throw new Error("Expected a profile image");
+      const png = Buffer.from(photo.data, "base64");
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([200, 250]);
+      const pixels = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+      expect([...pixels.subarray(0, 4)]).toEqual([0, 40 + index, 255, 255]);
+      expect([...pixels.subarray(-3)]).toEqual([40 + index, 255, 255]);
+    }
+    expect(adb.mock.calls.map(([args]) => args.join(" ")).filter((call) => call.includes("input "))).toEqual([
+      "-t 8 shell input tap 40 225", "-t 8 shell input tap 200 225", "-t 8 shell input tap 200 225",
+    ]);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("returns only the profile when images are explicitly turned off", async () => {
+    const { use, adb } = phone([carouselProfile(1)], false, 0, screenshot);
+    const result = await use("view_profile", { include_images: false });
+    const [summary] = result.content;
+    expect(result.isError).toBeUndefined();
+    expect(result.content).toHaveLength(1);
+    expect(summary?.type === "text" && Object.keys(JSON.parse(summary.text))).toEqual(["profile"]);
+    expect(adb.mock.calls.some(([args]) => args.includes("screencap") || args.includes("tap"))).toBe(false);
+  });
+
+  it("reports the captured pages when a profile control covers the carousel edge", async () => {
+    const overlay = branch("", "", "[150,140][220,330]", 'clickable="true"');
+    const { use, adb } = phone([carouselProfile(1, overlay)], false, 0, screenshot);
+    const result = await use("view_profile", { include_images: true });
+    expect(result.isError).toBeUndefined();
+    const summary = result.content[0];
+    expect(summary?.type === "text" && JSON.parse(summary.text).images).toEqual({ pages: [1], total: 3 });
+    expect(adb.mock.calls.some(([args]) => args.includes("tap"))).toBe(false);
+  });
+});
 
 describe("phone MCP parsing", () => {
   it("keeps physical USB devices distinguishable from network and emulator transports", () => {

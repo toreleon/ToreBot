@@ -1,6 +1,6 @@
 import type { ServerResponse } from "node:http";
 
-import type { AndroidEmulatorClaim } from "../../shared/android-emulator.ts";
+import { ANDROID_PROFILE_VIEW, ANDROID_TINDER_CHAT, ANDROID_TINDER_PROFILE, type AndroidEmulatorClaim } from "../../shared/android-emulator.ts";
 import { CONTROL_WAIT_MS } from "../control-client.ts";
 import type { json } from "../harness/http.ts";
 import type { PhoneHold } from "../phone-screen/hold.ts";
@@ -50,6 +50,7 @@ export function createPhoneGate(deps: {
     const midCall = body?.wait === false;
     if (!midCall && body?.tool === "status") return { ok: true };
     const tool = midCall ? undefined : body?.tool;
+    if (tool === ANDROID_TINDER_PROFILE && !ctx.personTurn) return { ok: false, status: 403, error: "Ask Tinder Bot to update your profile in a chat." };
     if (midCall && deps.hold.held) return { ok: false, status: 423, reason: "person" };
     const owner = deps.resources.holder(resource);
     if (midCall && deps.waitForClaim && (owner?.threadId !== ctx.turn.threadId || owner.generation !== ctx.turn.generation)) {
@@ -60,7 +61,7 @@ export function createPhoneGate(deps: {
     }
     ctx.requireActive();
     deps.hold.release();
-    if (tool === "read_screen" || tool === "screenshot" || tool === "open_app") takeHandBack(ctx.turn);
+    if (tool === "read_screen" || tool === "screenshot" || tool === "open_app" || tool === ANDROID_PROFILE_VIEW || tool === ANDROID_TINDER_CHAT || tool === ANDROID_TINDER_PROFILE) takeHandBack(ctx.turn);
     if (wasHandedBack(ctx.turn)) return { ok: false, status: 423, reason: "handed-back" };
     return { ok: true };
   }

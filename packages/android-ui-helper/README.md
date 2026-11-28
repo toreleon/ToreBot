@@ -1,6 +1,8 @@
 # Android UI reader
 
-PhoneUse virtual displays use the helper to read accessibility nodes from one display and one assigned Android app. Install version 2 on the shared emulator before enabling virtual displays.
+`view_profile` uses the installed helper on a managed Android emulator. The helper reads the open Tinder profile's accessibility tree within one instrumentation session per call. An emulator without the helper uses the ADB XML reader.
+
+PhoneUse virtual displays use the same helper to read accessibility nodes from one display and one assigned Android app. Install version 2 on the shared emulator before enabling virtual displays.
 
 Build the helper with JDK 17 or newer and an `ANDROID_HOME` SDK containing `platforms;android-36` and `build-tools;36.0.0`.
 

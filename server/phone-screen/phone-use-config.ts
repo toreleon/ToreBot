@@ -19,6 +19,8 @@ const binding = phoneAppScope.extend({
   fallbackDeviceId: id.optional(),
   account: z.string().trim().min(1).max(120).optional(),
   notificationChannels: z.array(z.string().min(1).max(80)).max(24).optional(),
+  recordProfiles: z.boolean().optional(),
+  autoSaveProfile: z.boolean().optional(),
 }).strict();
 
 const device = z.object({ name: z.string(), serial: z.string(), adbPath: z.string(), port: z.number(),

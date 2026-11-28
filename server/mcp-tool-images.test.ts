@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractMcpImages } from "./mcp-tool-images.ts";
+import { extractMcpImages, MCP_CONTEXT_ONLY_IMAGES } from "./mcp-tool-images.ts";
 
 describe("extractMcpImages", () => {
   it("pulls image blocks out of a raw content array, ignoring text", () => {
@@ -13,6 +13,13 @@ describe("extractMcpImages", () => {
   it("pulls image blocks out of a { content: [...] } wrapper", () => {
     const result = { content: [{ type: "image", data: "xyz", mimeType: "image/jpeg" }], isError: false };
     expect(extractMcpImages(result)).toEqual([{ type: "image", data: "xyz", mimeType: "image/jpeg" }]);
+  });
+
+  it("leaves reference images in the tool result without publishing them as reply images", () => {
+    const image = { type: "image", data: "xyz", mimeType: "image/png" };
+    const result = { content: [image], _meta: { [MCP_CONTEXT_ONLY_IMAGES]: true } };
+    expect(extractMcpImages(result)).toEqual([]);
+    expect(result.content).toEqual([image]);
   });
 
   it("returns [] for text-only, missing, or malformed input", () => {

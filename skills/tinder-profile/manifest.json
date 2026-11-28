@@ -1,0 +1,9 @@
+{
+  "id": "tinder-profile",
+  "name": "Tinder Profile",
+  "version": "0.4.0",
+  "description": "Polish the person’s own Tinder bio and photos through the Android emulator.",
+  "defaultEnabled": true,
+  "triggerTerms": ["tinder", "optimize my profile", "rewrite my bio", "set up my profile"],
+  "requiredCapabilities": ["tinderProfile"]
+}

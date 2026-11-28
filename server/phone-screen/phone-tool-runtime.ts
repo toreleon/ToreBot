@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { PhoneUseDevice } from "../../shared/phone-use.ts";
+import type { PhoneUseBinding, PhoneUseDevice } from "../../shared/phone-use.ts";
+import { ANDROID_PROFILE_VIEW, ANDROID_TINDER_CHAT, ANDROID_TINDER_PROFILE } from "../../shared/android-emulator.ts";
 import { TOOLS, type PhoneToolDisplay } from "../drivers/phone-proxy.ts";
 import { PhoneAppNotFocused, requireAppWindow, type PhoneToolApp } from "../drivers/phone-use-app.ts";
 import type { PhoneAppScope } from "./phone-use-config.ts";
@@ -9,12 +10,14 @@ import { readNativeDisplay } from "./native-profile-reader.ts";
 import type { AndroidGuest, createPhoneDeviceIo } from "./phone-device-io.ts";
 import { openPhoneSession, type PhoneSession } from "./session.ts";
 
-export function phoneToolRefusal(name: string, review: boolean) {
+export function phoneToolRefusal(name: string, args: Record<string, unknown>, app: PhoneUseBinding, review: boolean) {
   if (review) {
     if (name === "status" || name === "read_screen" || name === "open_app") return;
+    if (app.packageName === "com.tinder" && name === ANDROID_TINDER_CHAT && (args.action === "list" || args.action === "read")) return;
     return "This notification review can only open and read the assigned app.";
   }
   if (name !== "list_apps" && TOOLS.some((tool) => tool.name === name)) return;
+  if (app.packageName === "com.tinder" && [ANDROID_PROFILE_VIEW, ANDROID_TINDER_CHAT, ANDROID_TINDER_PROFILE].includes(name)) return;
   return "This tool is unavailable for the assigned app.";
 }
 
@@ -28,12 +31,13 @@ export function phoneToolRuntime(deps: {
   session?: PhoneSession;
   check(): Promise<void>;
   signal: AbortSignal;
+  photoPicker: boolean;
 }) {
   const { emulator, guest, app, displayId, signal, check } = deps;
   async function active() {
     signal.throwIfAborted();
     await check();
-    const window = await requireAppWindow(async (args) => (await guest.run(args)).toString("utf8"), app, displayId);
+    const window = await requireAppWindow(async (args) => (await guest.run(args)).toString("utf8"), app, displayId, deps.photoPicker);
     await check();
     return window;
   }

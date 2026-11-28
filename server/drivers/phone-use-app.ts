@@ -19,19 +19,22 @@ export async function openAssignedApp(onDevice: OnDevice, serial: string, app: P
   return `Opened ${app.label}.`;
 }
 
-export function restrictDevice(onDevice: OnDevice, app: PhoneToolApp, displayId?: number): OnDevice {
+const PHOTO_PICKER_PACKAGES = new Set(["com.google.android.providers.media.module", "com.android.providers.media.module",
+  "com.google.android.documentsui", "com.android.documentsui"]);
+
+export function restrictDevice(onDevice: OnDevice, app: PhoneToolApp, photoPicker: boolean, displayId?: number): OnDevice {
   return async (serial, args, binary) => {
-    await requireAppWindow(async (command) => (await onDevice(serial, command)).toString("utf8"), app, displayId);
+    await requireAppWindow(async (command) => (await onDevice(serial, command)).toString("utf8"), app, displayId, photoPicker);
     return onDevice(serial, args, binary);
   };
 }
 
 export class PhoneAppNotFocused extends Error {}
 
-export async function requireAppWindow(run: (args: string[]) => Promise<string>, app: PhoneToolApp, displayId?: number) {
+export async function requireAppWindow(run: (args: string[]) => Promise<string>, app: PhoneToolApp, displayId?: number, photoPicker = false) {
   const active = await foregroundApp(run, displayId);
   if (active?.androidUser !== app.androidUser ||
-      active.packageName !== app.packageName) {
+      (active.packageName !== app.packageName && !(photoPicker && PHOTO_PICKER_PACKAGES.has(active.packageName)))) {
     throw new PhoneAppNotFocused(`Open ${app.label} on this Phone, then read the screen again.`);
   }
   return active;
