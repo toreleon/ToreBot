@@ -9,6 +9,7 @@ import type {
 import type { LocalModelFacts, OllamaProblem } from "../shared/local-model.ts";
 import type { ProviderIcon } from "../shared/provider-icon.ts";
 import type { ContextBreakdown } from "../shared/context-breakdown.ts";
+import type { SignInOutcome } from "../shared/sign-in-outcome.ts";
 import type { LiveVoiceStarter } from "./live-call-controller.ts";
 
 export type { CloudBackend, EffortLevel, ModelSelection } from "../shared/wire.ts";
@@ -537,6 +538,9 @@ export interface ProviderAuthenticationStatus extends Omit<ProviderAuthenticatio
   phase: "waiting" | "verifying" | "succeeded" | "failed" | "expired" | "cancelled";
   /** Safe, actionable copy; never unfiltered CLI output or credentials. */
   message?: string;
+  /** Why it ended, as a fixed code (shared/sign-in-outcome.ts), where the engine's sign-in knows; `interrupted` for a
+   * sign-in the server's stop or restart cut short. Absent on `waiting`, `verifying` and `succeeded`. */
+  reason?: SignInOutcome;
 }
 
 export interface ModelCatalog {
