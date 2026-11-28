@@ -281,6 +281,7 @@ export function createLiveStreamClient(botId: string, events: PreviewStreamEvent
       viewerId = data.viewerId;
       inputBatch = Number.isSafeInteger(data.inputBatch) ? Math.max(1, Math.min(Number(data.inputBatch), 64)) : 1;
       resume.viewer = "";
+      if (data.preview === true) events.onMessage?.({ type: "previewMode" });
       events.onConnectedChange(true);
       drops.kick();
       if (size !== opening) sendSize();
@@ -292,7 +293,10 @@ export function createLiveStreamClient(botId: string, events: PreviewStreamEvent
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
       const metadata = (data.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number };
-      const image = jpegSize(bytes);
+      const png = data.format === "png";
+      const image = png && metadata.deviceWidth && metadata.deviceHeight
+        ? { width: metadata.deviceWidth, height: metadata.deviceHeight }
+        : jpegSize(bytes);
       if (image && metadata.deviceWidth && metadata.deviceHeight) {
         const size = browserFrameSize(image.width, image.height, metadata.deviceWidth, metadata.deviceHeight);
         if (size.width !== viewport?.width || size.height !== viewport.height) {
@@ -300,7 +304,8 @@ export function createLiveStreamClient(botId: string, events: PreviewStreamEvent
           events.onViewport(size);
         }
       }
-      events.onFrame(bytes.buffer);
+      if (png) events.onFrame(bytes.buffer, "png");
+      else events.onFrame(bytes.buffer);
       void post({ type: "ack", seq: data.seq }, viewerId).catch(() => undefined);
     });
     listen("tabs", (data) => { if (Array.isArray(data.tabs)) events.onMessage?.({ type: "tabs", tabs: data.tabs }); });

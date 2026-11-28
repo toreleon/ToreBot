@@ -222,8 +222,7 @@ export interface BrowserEngineSummary {
   myChromeOn?: { name: string; device: "PC" | "Mac" | "computer"; online: boolean };
   /** On My Cloud with no computer lending Chrome: it can be lent from the desktop app. */
   myChromeLendable?: true;
-  /** browserEngine.engine: "chrome" when the bots' browsers run on OpenMausBot's own Chrome driver. */
-  engine?: "agent-browser" | "chrome";
+  engine?: "agent-browser" | "chrome" | "lightpanda";
   /** The desktop app shows the Chrome engine's browsers as panes the person uses directly (browserEngine.surface "pane"). */
   pane?: true;
   /** browserEngine.cloudDisplay is on and this server can run it: the panel shows the browser's window as a remote
@@ -245,9 +244,8 @@ export interface BrowserEngineSummary {
 export interface BrowserProfile {
   id: string;
   name: string;
-  /** "chrome": the profile's bots use the person's own Chrome (My Chrome).
-   * Absent is the built-in browser. */
-  browser?: "chrome";
+  /** "chrome" connects to My Chrome, "chromium" uses interactive Chrome on the host. */
+  browser?: "chrome" | "chromium";
   /** Read-only durable Electron routing inherited from legacy profiles.
    * Config PATCH payloads must omit it. */
   partitionId?: string;

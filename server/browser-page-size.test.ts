@@ -50,6 +50,14 @@ describe("the page size of a watched agent-browser page", () => {
     expect(applied).toEqual([{ width: 1440, height: 819 }]);
   });
 
+  it("sizes a page preview to the panel and preserves its aspect ratio within the pixel limit", async () => {
+    const { sizes, applied } = setup();
+    await sizes.resize("s", { width: 365, height: 686 }, false, true);
+    expect(applied[0]).toEqual({ width: 365, height: 686 });
+    await sizes.resize("s", { width: 3840, height: 2160 }, false, true);
+    expect(applied[1]).toEqual({ width: 2413, height: 1357 });
+  });
+
   it("leaves an unwatched page to the bot's next call, which sizes it first, and sizes a new browser again", async () => {
     const { sizes, applied, state } = setup({ watched: false });
     await sizes.resize("s", { width: 400, height: 750 });

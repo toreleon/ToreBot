@@ -115,6 +115,16 @@ describe("the picture and the page", () => {
     expect(connect.mock.calls[0]![0]).toEqual({ maxWidth: 3200, maxHeight: 2000, width: 1600, height: 1000 });
   });
 
+  it("reports the first painted frame again after the browser reconnects", async () => {
+    const onFirstFrame = vi.fn();
+    const { events, show } = await mount({ onFirstFrame });
+    await show(control("you"));
+    expect(onFirstFrame).toHaveBeenCalledTimes(1);
+    await act(async () => events().onConnectedChange(false));
+    await show(control("you"));
+    expect(onFirstFrame).toHaveBeenCalledTimes(2);
+  });
+
   it("sends a resize while it only watches, so the page keeps filling the panel", async () => {
     const { client, show } = await mount();
     await show(control("agent"));

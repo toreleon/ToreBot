@@ -992,6 +992,26 @@ describe("what a bot gets", () => {
     expect(pushy.env.AGENT_BROWSER_ARGS!.split("\n")).toEqual(["--lang=en-IN", NO_BACK_FORWARD_CACHE, cacheArg, "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--use-mock-keychain"]);
   });
 
+  it("runs Lightpanda through the egress gate without reusing a Chrome profile or launcher", () => {
+    const input = {
+      binaryPath: "/x/agent-browser", session: "bot-1", encryptionKey: "k", lightpandaPath: "/tools/lightpanda",
+      env: { AGENT_BROWSER_EXECUTABLE_PATH: "/opt/chrome", AGENT_BROWSER_RESTORE: "other-profile" },
+      launcher: { AGENT_BROWSER_EXECUTABLE_PATH: "/d/chrome-launcher.sh", AGENT_BROWSER_ARGS: "--lang=en-IN", AGENT_BROWSER_PROXY: "direct://" },
+    };
+    const { env } = agentBrowserIntegration({ ...input, egressPort: 45123 });
+    expect(env).toMatchObject({
+      AGENT_BROWSER_ENGINE: "lightpanda", AGENT_BROWSER_EXECUTABLE_PATH: "/tools/lightpanda",
+      AGENT_BROWSER_PROXY: "socks5h://127.0.0.1:45123", AGENT_BROWSER_RESTORE_SAVE: "never",
+    });
+    for (const key of ["AGENT_BROWSER_ARGS", "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_RESTORE", "AGENT_BROWSER_PROXY_BYPASS"]) {
+      expect(env).not.toHaveProperty(key);
+    }
+    expect(agentBrowserIntegration(input).env.AGENT_BROWSER_PROXY).toBe("socks5h://127.0.0.1:0");
+    const attached = agentBrowserIntegration({ ...input, attach: {} }).env;
+    expect(attached).toMatchObject({ AGENT_BROWSER_AUTO_CONNECT: "1", AGENT_BROWSER_EXECUTABLE_PATH: "/opt/chrome" });
+    expect(attached).not.toHaveProperty("AGENT_BROWSER_ENGINE");
+  });
+
   it("forwards the explicit Chrome path without copying arbitrary environment or overriding session isolation", () => {
     vi.stubEnv("AGENT_BROWSER_EXECUTABLE_PATH", "/process/chrome");
     const spec = agentBrowserIntegration({

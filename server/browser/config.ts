@@ -16,7 +16,7 @@ export function isValidCdpTarget(value: unknown): value is string {
   return CDP_URL.test(value);
 }
 
-export type BrowserEngineKind = "agent-browser" | "chrome";
+export type BrowserEngineKind = "agent-browser" | "chrome" | "lightpanda";
 
 /** `attachCdpUrl`: a running Chrome that My Chrome profiles attach to. Config only, never env: the ambient environment must not redirect a bot's browser. */
 export const browserEngineConfigSchema = z.object({
@@ -24,8 +24,8 @@ export const browserEngineConfigSchema = z.object({
     { message: "browserEngine.attachCdpUrl must be a CDP port (1-65535) or an http(s)/ws(s) URL" }).optional(),
   idleTimeoutMinutes: z.number().int().min(1).max(60).optional(), // an unused browser closes after this; 10 when unset, 3 on MausBot Cloud
   egress: browserEgressConfigSchema.optional(),
-  /** "chrome" runs the bots' browsers on OpenMausBot's own Chrome driver, an early test; agent-browser is the default. */
-  engine: z.enum(["agent-browser", "chrome"]).optional(),
+  /** "lightpanda" runs the built-in browser via agent-browser with session-only sign-ins. "chrome" selects OpenMausBot's Chrome driver. */
+  engine: z.enum(["agent-browser", "chrome", "lightpanda"]).optional(),
   /** "pane" shows the Chrome engine's browser on the desktop app as a real page the person uses directly, an early test; streamed when unset. */
   surface: z.enum(["stream", "pane"]).optional(),
   /** On a Linux server with Xvnc, the new engine's Chrome runs with its window on a private display that the browser panel
@@ -46,7 +46,7 @@ export interface BrowserEngineConfig {
 }
 
 export function browserEngineKind(cfg: { browserEngine?: BrowserEngineConfig }): BrowserEngineKind {
-  return cfg.browserEngine?.engine === "chrome" ? "chrome" : "agent-browser";
+  return cfg.browserEngine?.engine ?? "agent-browser";
 }
 
 /** The desktop pane needs the Chrome engine too: it is that engine's browser, shown natively. */

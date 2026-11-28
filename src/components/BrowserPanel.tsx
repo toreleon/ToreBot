@@ -50,7 +50,10 @@ function tabsOf(value: unknown): BrowserTab[] {
 export function LiveBrowser({ bot, signIn, page }: { bot: Bot; signIn?: BrowserSignIn; page?: BrowserPage }) {
   const { state } = useStore();
   const [fallback, setFallback] = useState(false);
-  const stream = state.config?.browserEngine?.engine === "chrome" && !fallback;
+  const engine = state.config?.browserEngine?.engine;
+  const profile = state.config?.browserProfiles?.find((candidate) => candidate.id === bot.browserProfile);
+  const stream = (engine === "chrome" || profile?.browser === "chromium") && !fallback;
+  const [previewMode, setPreviewMode] = useState(false);
   const [noDesktop, setNoDesktop] = useState(false);
   const desktopView = stream && state.config?.browserEngine?.desktopView === true && !noDesktop;
   // The desktop app shows this browser natively over the page area; the stream underneath shows through any overlay.
@@ -129,8 +132,9 @@ export function LiveBrowser({ bot, signIn, page }: { bot: Bot; signIn?: BrowserS
     setGone(false);
     setNotReaching(false);
     setAsleep("");
+    setPreviewMode(false);
     pageNow.current = null;
-  }, [bot.id, bot.browserProfile, scopedThread, attempt, stream]);
+  }, [bot.id, bot.browserProfile, scopedThread, attempt, stream, engine]);
 
   const connect = useCallback<SurfaceConnect>((target, events) => {
     const scope: Record<string, string> = scopedThread ? { threadId: scopedThread } : {};
@@ -142,7 +146,7 @@ export function LiveBrowser({ bot, signIn, page }: { bot: Bot; signIn?: BrowserS
       // 120 s matches the server's browser requestTimeoutMs.
       method: "POST", body: JSON.stringify({ ...body, viewerId }), timeoutMs: 120_000,
     }), resume.current, scope, { width: target.width, height: target.height });
-  }, [bot.id, bot.browserProfile, scopedThread, stream, desktopView]);
+  }, [bot.id, bot.browserProfile, scopedThread, stream, desktopView, engine]);
 
   const interact = useCallback((input: PreviewStreamInput) => {
     if (controlRef.current?.controller === "another-viewer") {
@@ -210,6 +214,8 @@ export function LiveBrowser({ bot, signIn, page }: { bot: Bot; signIn?: BrowserS
       const next = message.setting as PreviewViewportSetting | undefined;
       if (next && (next.mode === "fill" || next.mode === "preset")) setSetting(next);
       if (typeof message.zoom === "number") setZoom(message.zoom);
+    } else if (message.type === "previewMode") {
+      setPreviewMode(true);
     } else if (message.type === "inputHalted") {
       setNotReaching(message.halted === true);
     } else if (message.type === "starting") {
@@ -328,10 +334,10 @@ export function LiveBrowser({ bot, signIn, page }: { bot: Bot; signIn?: BrowserS
     setConnected(false);
     setError("");
   }, [shown]);
-  const typingReady = connected && you;
+  const preview = !stream && (previewMode || (engine === "lightpanda" && !profile?.browser));
+  const typingReady = connected && you && !preview;
   const obscured = useNativeViewObscured(showProfiles || showTyping || showImport, paneMode);
-  const profile = state.config?.browserProfiles?.find((candidate) => candidate.id === bot.browserProfile);
-  const importable = cookieImportAvailable(state.config) && bot.browserProfile !== "guest"
+  const importable = !preview && cookieImportAvailable(state.config) && bot.browserProfile !== "guest"
     && !(profile?.browser === "chrome" && state.config?.browserEngine?.myChrome === true);
   // A page's alert, confirm or prompt is answered in the panel's own card, under where the native pane would be.
   const paneVisible = paneMode && shown && connected && !asleep && !heldElsewhere && !gone && !starting && !obscured && !control?.dialog;
@@ -376,7 +382,7 @@ export function LiveBrowser({ bot, signIn, page }: { bot: Bot; signIn?: BrowserS
   const passkeyWall = passkeyWallAt(nav.url);
   return <div ref={panel} className={maximized
     ? "fixed inset-0 z-50 flex flex-col overflow-hidden bg-card text-ink"
-    : "flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-hairline/40 bg-card text-ink"} data-browser-transport={stream ? "stream" : "live"}>
+    : "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-hairline/40 bg-card text-ink"} data-browser-transport={stream ? "stream" : "live"}>
     <ChromeRow
       ref={address}
       botName={bot.name}
@@ -426,15 +432,17 @@ export function LiveBrowser({ bot, signIn, page }: { bot: Bot; signIn?: BrowserS
     />
     {(error || (notReaching && connected)) && <div role="alert" className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline/30 px-3 py-2 text-[12px] text-danger"><span>{notReaching && connected ? t("browser.input.notReaching") : error}</span>{(!connected || notReaching) && <button className="shrink-0 underline" onClick={reconnect}>{t("browser.panel.reconnect")}</button>}</div>}
     {takeStatus === "stale" && <div role="status" className="shrink-0 border-b border-hairline/30 px-3 py-1.5 text-[12px] text-accent-text">{t("browser.control.stale", { name: bot.name })}</div>}
-    {passkeyWall && passkeyDismissed !== nav.url && <PasskeyNotice wall={passkeyWall} botName={bot.name} onDismiss={() => setPasskeyDismissed(nav.url)} />}
-    <div ref={pageArea} {...(paneMode ? { "data-native-view-host": "" } : {})} className="relative flex min-h-0 flex-1 flex-col bg-inset/40">
+    {!preview && passkeyWall && passkeyDismissed !== nav.url && <PasskeyNotice wall={passkeyWall} botName={bot.name} onDismiss={() => setPasskeyDismissed(nav.url)} />}
+    {preview && <div className="shrink-0 border-b border-hairline/30 px-3 py-1.5 text-[12px] text-ink-secondary">{t("browser.panel.lightpandaPreview")}</div>}
+    <div ref={pageArea} {...(paneMode ? { "data-native-view-host": "" } : {})} className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-inset/40">
       {shown ? (
         <StreamSurface
           key={`${attempt}:${stream ? "stream" : "live"}:${bot.browserProfile ?? ""}${desktopView ? ":desktop" : ""}`}
           ref={surface}
           connect={connect}
           input={interact}
-          label={t("browser.panel.pageLabel", { name: bot.name })}
+          label={preview ? t("browser.panel.lightpandaPreview") : t("browser.panel.pageLabel", { name: bot.name })}
+          readOnly={preview}
           onClient={onClient}
           onControl={onControl}
           onMessage={onMessage}

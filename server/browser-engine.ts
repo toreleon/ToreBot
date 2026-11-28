@@ -1,7 +1,7 @@
 // The bots' browser engine, agent-browser. Fail closed with a reason a person can act on, never a silently browserless bot.
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 
@@ -26,6 +26,17 @@ import {
 const ENGINE_DIR = "tools/agent-browser";
 const KEY_FILE = "browser-engine-key";
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
+const LIGHTPANDA_VERSION = "1.0.6";
+const LIGHTPANDA_ASSETS = new Map([
+  ["linux-x64", { asset: "lightpanda-x86_64-linux", bytes: 76_649_800, sha256: "a9bff4c0b8498433cd16d8165a5e5b47181e5690d4c8e1f011d601f1f2e8a467" }],
+  ["linux-arm64", { asset: "lightpanda-aarch64-linux", bytes: 74_092_616, sha256: "26e0042a52f493d8cc1b04faef42aea9b46bef9ccfcc86170098bd330c19a890" }],
+  ["darwin-x64", { asset: "lightpanda-x86_64-macos", bytes: 94_759_402, sha256: "d2bb233b444a075057cd48a1da88d45c640e292a9de85ceff026793b091e126d" }],
+  ["darwin-arm64", { asset: "lightpanda-aarch64-macos", bytes: 91_018_840, sha256: "1a27a8692bc0e3821fbcbd5108608ef5233d2d64097ff0cf7837d1be9fe3f03b" }],
+]);
+
+export function pinnedLightpandaPath(dataDir = DATA_DIR): string {
+  return join(dataDir, "tools", "lightpanda", LIGHTPANDA_VERSION, "lightpanda");
+}
 
 /** agent-browser's restore looks up a filename prefix; fixed-length keys keep `work` from restoring `work-client`. */
 export function browserRestoreKey(session: string): string {
@@ -425,20 +436,39 @@ export async function installAgentBrowserBinary(options: {
   const platform = options.platform ?? process.platform;
   const asset = options.asset ?? resolveAgentBrowserReleaseAsset(platform, options.arch ?? process.arch, options.musl ?? isMusl(platform));
   if (!asset) throw new Error(`agent-browser publishes no build for ${platform}-${options.arch ?? process.arch}.`);
-  const destination = pinnedBinaryPath(options.dataDir, platform, options.arch);
-  const directory = join(destination, "..");
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const url = agentBrowserReleaseUrl(asset);
-  options.log?.(`downloading agent-browser ${agentBrowserReleaseVersion(asset)} (${Math.round(asset.bytes / 1024 / 1024)} MB, digest pinned)`);
+  return installBrowserBinary({
+    name: "agent-browser", version: agentBrowserReleaseVersion(asset), url: agentBrowserReleaseUrl(asset),
+    destination: pinnedBinaryPath(options.dataDir, platform, options.arch), bytes: asset.bytes, sha256: asset.sha256,
+  }, options);
+}
+
+export async function ensureLightpandaBinary(options: { dataDir?: string; log?: (line: string) => void } = {}): Promise<void> {
+  const destination = pinnedLightpandaPath(options.dataDir);
+  if (executable(destination)) return;
+  const target = `${process.platform}-${process.arch}`;
+  const asset = LIGHTPANDA_ASSETS.get(target);
+  if (!asset) throw new Error(`Lightpanda publishes no build for ${target}.`);
+  await installBrowserBinary({
+    ...asset, destination, name: "Lightpanda", version: LIGHTPANDA_VERSION,
+    url: `https://github.com/lightpanda-io/browser/releases/download/${LIGHTPANDA_VERSION}/${asset.asset}`,
+  }, options);
+}
+
+async function installBrowserBinary(release: {
+  name: string; version: string; url: string; destination: string; bytes: number; sha256: string;
+}, options: { fetchImpl?: typeof fetch; log?: (line: string) => void }): Promise<string> {
+  const { name, version, url, destination, bytes, sha256 } = release;
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  options.log?.(`downloading ${name} ${version} (${Math.round(bytes / 1024 / 1024)} MB, digest pinned)`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
   timer.unref?.();
   let body: Buffer;
   try {
     const response = await (options.fetchImpl ?? fetch)(url, { redirect: "follow", signal: controller.signal });
-    if (!response.ok) throw new Error(`the agent-browser download failed (HTTP ${response.status})`);
+    if (!response.ok) throw new Error(`the ${name} download failed (HTTP ${response.status})`);
     const declared = Number(response.headers.get("content-length") ?? NaN);
-    if (Number.isFinite(declared) && declared !== asset.bytes) throw new Error("the agent-browser download did not match its pinned size; nothing was installed");
+    if (Number.isFinite(declared) && declared !== bytes) throw new Error(`the ${name} download did not match its pinned size`);
     // Stream, never buffer: a body past the pinned size is cut off mid-flight.
     const chunks: Uint8Array[] = [];
     let received = 0;
@@ -447,32 +477,23 @@ export async function installAgentBrowserBinary(options: {
         for await (const chunk of response.body) {
           chunks.push(chunk);
           received += chunk.byteLength;
-          if (received > asset.bytes) { controller.abort(); break; }
+          if (received > bytes) { controller.abort(); break; }
         }
       } catch (error) {
-        if (received <= asset.bytes) throw error;
+        if (received <= bytes) throw error;
       }
       body = Buffer.concat(chunks);
     } else {
       body = Buffer.from(await response.arrayBuffer());
-      if (body.length > asset.bytes) controller.abort();
+      if (body.length > bytes) controller.abort();
     }
   } finally {
     clearTimeout(timer);
   }
-  if (body.length !== asset.bytes) throw new Error("the agent-browser download did not match its pinned size; nothing was installed");
+  if (body.length !== bytes) throw new Error(`the ${name} download did not match its pinned size`);
   const digest = createHash("sha256").update(body).digest("hex");
-  if (digest !== asset.sha256) throw new Error("the agent-browser download failed its SHA-256 check; nothing was installed");
-  try {
-    for (const name of readdirSync(directory)) {
-      if (!name.endsWith(".part")) continue;
-      try { unlinkSync(join(directory, name)); } catch {}
-    }
-  } catch {}
-  const staging = `${destination}.${randomBytes(6).toString("hex")}.part`;
-  writeFileSync(staging, body, { mode: 0o755 });
-  if (platform !== "win32") chmodSync(staging, 0o755);
-  renameSync(staging, destination);
+  if (digest !== sha256) throw new Error(`the ${name} download failed its SHA-256 check`);
+  writeFileAtomic(destination, body, { mode: 0o755 });
   return destination;
 }
 
@@ -561,6 +582,26 @@ export function browserEngineStatus(options: BrowserLookupOptions = {}): Browser
     : { kind: "unavailable", reason: `agent-browser publishes no build for ${platform}-${arch}`, installable: false };
 }
 
+function executable(path: string): boolean {
+  try { accessSync(path, constants.X_OK); return statSync(path).isFile(); }
+  catch { return false; }
+}
+
+type LightpandaEngineStatus =
+  | (Extract<BrowserEngineStatus, { kind: "ready" }> & { lightpandaPath: string })
+  | Extract<BrowserEngineStatus, { kind: "unavailable" }>;
+
+export function lightpandaEngineStatus(options: BrowserLookupOptions = {}): LightpandaEngineStatus {
+  const target = `${options.platform ?? process.platform}-${options.arch ?? process.arch}`;
+  if (!LIGHTPANDA_ASSETS.has(target)) return { kind: "unavailable", reason: `Lightpanda publishes no build for ${target}`, installable: false };
+  const agent = browserEngineStatus(options);
+  if (agent.kind !== "ready") return agent;
+  const lightpandaPath = pinnedLightpandaPath(options.dataDir);
+  return executable(lightpandaPath)
+    ? { ...agent, lightpandaPath, version: LIGHTPANDA_VERSION }
+    : { kind: "unavailable", reason: "Lightpanda is not installed on this machine yet", installable: true };
+}
+
 const PROFILE_CACHE_ARG = `--disk-cache-size=${64 * 1024 * 1024}`;
 export const NO_BACK_FORWARD_CACHE = "--disable-back-forward-cache";
 
@@ -588,6 +629,7 @@ export function agentBrowserIntegration(input: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   arch?: string;
+  lightpandaPath?: string;
   /** The person's own Chrome: agent-browser auto-connects (DevToolsActivePort, then ports 9222/9229) or uses `cdpUrl`, which
    * comes only from workspace config, never the ambient environment. */
   attach?: { cdpUrl?: string };
@@ -616,6 +658,17 @@ export function agentBrowserIntegration(input: {
     if (input.attach.cdpUrl) env.AGENT_BROWSER_CDP = input.attach.cdpUrl;
     else env.AGENT_BROWSER_AUTO_CONNECT = "1";
     env.AGENT_BROWSER_RESTORE_SAVE = "never";
+  } else if (input.lightpandaPath) {
+    if (sourceEnv.PATH) env.PATH = sourceEnv.PATH;
+    Object.assign(env, {
+      AGENT_BROWSER_ENGINE: "lightpanda",
+      AGENT_BROWSER_EXECUTABLE_PATH: input.lightpandaPath,
+      AGENT_BROWSER_HEADLESS: "1",
+      AGENT_BROWSER_PROXY: `socks5h://127.0.0.1:${input.egressPort ?? 0}`,
+      AGENT_BROWSER_RESTORE_SAVE: "never",
+      LIGHTPANDA_DISABLE_TELEMETRY: "true",
+    });
+    return { command: input.binaryPath, args: ["mcp", "--tools", "core", "--no-webmcp"], env };
   } else {
     // A restore name, not a boolean; fixed-length because agent-browser matches name prefixes.
     env.AGENT_BROWSER_RESTORE = browserRestoreKey(input.session);
@@ -684,7 +737,8 @@ export function browserSessionId(botId: string, partitionId: string, dataDir = D
 }
 
 /** `chrome` names the browser the engine starts, e.g. "Google Chrome 153 (installed)". */
-export function describeBrowserEngine(status: BrowserEngineStatus, chrome?: string): string {
+export function describeBrowserEngine(status: BrowserEngineStatus | LightpandaEngineStatus, chrome?: string): string {
+  if (status.kind === "ready" && "lightpandaPath" in status) return `browser engine: Lightpanda ${status.version} at ${status.lightpandaPath}`;
   return status.kind === "ready"
     ? `browser engine: agent-browser ${status.version} at ${status.binaryPath}${status.warning ? ` (${status.warning})` : ""}${chrome ? `; browser: ${chrome}` : ""}`
     : `browser engine: unavailable (${status.reason})`;

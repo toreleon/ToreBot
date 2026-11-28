@@ -10,7 +10,7 @@ import {
   type FailedRequest, type HealthDelta, type RelayRead,
 } from "./browser-page-health.ts";
 import { RelayPorts, RelayTimeout, relay, relayPorts, relayTarget, type RelayTarget } from "./browser-relay.ts";
-import { attachesToChrome, type BrowserSpawnSpec } from "./browser-runtime.ts";
+import { attachesToChrome, usesLightpanda, type BrowserSpawnSpec } from "./browser-runtime.ts";
 import { sanitizeUrl, scrubBrowserResult } from "./browser-tool-shape.ts";
 import { browserEgress } from "./browser/egress/registry.ts";
 import { browserInputLog, type BrowserInputLog } from "./browser/input-log.ts";
@@ -404,10 +404,10 @@ export class BrowserSteps {
 
   refs(session: string): RefIndex { return this.session(session).refs; }
 
-  recentFrame(session: string): { png: string; format: "jpeg" } | null {
+  recentFrame(session: string): { png: string; format: "jpeg" | "png" } | null {
     const image = this.sessions.get(session)?.image;
     if (!image || this.now() - image.at >= FRESH_IMAGE_MS) return null;
-    try { return { png: readFileSync(image.path).toString("base64"), format: "jpeg" }; } catch { return null; }
+    try { return { png: readFileSync(image.path).toString("base64"), format: image.path.endsWith(".png") ? "png" : "jpeg" }; } catch { return null; }
   }
 
   /** Each read ≤ 1 s, all ≤ budgetMs; a timeout trips the breaker. agent-browser relaunches Chrome for any command outside its launch-free list. */
@@ -597,7 +597,9 @@ export class BrowserSteps {
     const geometry = facts.geometry ?? null;
     const navigated = Boolean(state.geometry && geometry && state.geometry.url !== geometry.url);
     const ref = state.target?.role !== undefined ? { role: state.target.role, name: state.target.name ?? "" } : undefined;
-    const { marker, why } = markerFor(state.box, state.geometry, geometry, { navigated, inFrame: state.target?.inFrame ?? false });
+    const format = usesLightpanda(call.spec.env) ? "png" : "jpeg";
+    const { marker, why } = format === "png" ? { marker: null, why: null }
+      : markerFor(state.box, state.geometry, geometry, { navigated, inFrame: state.target?.inFrame ?? false });
     const here = geometry ? pageKey(geometry.url) : null;
     if (steps.codeUrl !== null && here !== null && here !== steps.codeUrl) steps.codeUntil = 0;
     if (steps.secretPage !== null && here !== null && here !== steps.secretPage) steps.secretPage = null;
@@ -619,13 +621,14 @@ export class BrowserSteps {
     let imagePath: string | null = null;
     let captureMs: number | undefined;
     if (!imageSkipped && facts.captureFrom !== undefined) {
-      const slot = this.evidence.imageTarget(ctx.threadId, ctx.generation, step);
+      const slot = this.evidence.imageTarget(ctx.threadId, ctx.generation, step, format);
       if ("skipped" in slot) imageSkipped = slot.skipped;
       else {
         const captureStarted = this.now();
         let taken = false;
         try {
-          taken = (await relay(facts.captureFrom, { action: "screenshot", path: slot.path, format: "jpeg", quality: JPEG_QUALITY }, { timeoutMs: SCREENSHOT_MS, maxBytes: 65_536 })).success;
+          const picture = { action: "screenshot", path: slot.path, format, ...(format === "jpeg" ? { quality: JPEG_QUALITY } : {}) };
+          taken = (await relay(facts.captureFrom, picture, { timeoutMs: SCREENSHOT_MS, maxBytes: 65_536 })).success;
         } catch (error) { if (error instanceof RelayTimeout) this.ports.trip(call.session); }
         captureMs = this.now() - captureStarted;
         // A person who took the browser while the picture was taken keeps it out.

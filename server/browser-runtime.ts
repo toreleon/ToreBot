@@ -76,6 +76,10 @@ export function attachesToChrome(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.AGENT_BROWSER_CDP || env.AGENT_BROWSER_AUTO_CONNECT);
 }
 
+export function usesLightpanda(env: NodeJS.ProcessEnv | undefined): boolean {
+  return env?.AGENT_BROWSER_ENGINE === "lightpanda";
+}
+
 export function ownsBrowserViewport(env: NodeJS.ProcessEnv): boolean {
   return env.AGENT_BROWSER_HEADLESS === "1" && !attachesToChrome(env);
 }
@@ -438,15 +442,29 @@ export class BrowserRuntime {
 
   /** agent-browser runs one command at a time, and a frame behind a stuck action stays queued past its own timeout (0.37.0:
    * 27 frames during a 120 s stuck click kept it busy two more minutes), so frames are skipped while an action runs. */
-  async previewFrame<T>(session: string, capture: () => Promise<T>): Promise<T> {
-    if (this.gate(session).agents > 0 || this.lanes.held(session)) throw new Error("The browser is busy with an agent action.");
+  async previewFrame<T>(session: string, capture: () => Promise<T>, viewer?: string): Promise<T> {
+    const gate = this.gate(session);
+    if (gate.agents > 0 || gate.humans > 0 || this.lanes.held(session)) throw new Error("The browser is busy with another action.");
     const phases: Partial<BrowserTiming> = {};
-    return this.timed(session, "preview_frame", phases, () => this.agentAction(session, async () => {
-      const frame = (this.steps?.recentFrame(session) as T | null | undefined) ?? await capture();
+    const read = async () => {
+      const frame = (viewer === undefined ? this.steps?.recentFrame(session) as T | null | undefined : null) ?? await capture();
       const png = (frame as { png?: unknown } | null)?.png;
       if (typeof png === "string") phases.chars = png.length;
       return frame;
-    }, false));
+    };
+    return this.timed(session, "preview_frame", phases, async () => {
+      if (gate.owner === null || viewer === undefined) return this.agentAction(session, read, false);
+      if (!this.canControl(session, viewer)) throw new Error(BROWSER_CONTROL_REFUSAL);
+      gate.humans++;
+      try {
+        const frame = await read();
+        if (gate.releasing) throw new Error(BROWSER_CONTROL_REFUSAL);
+        return frame;
+      } finally {
+        gate.humans--;
+        this.changed(gate);
+      }
+    });
   }
 
   /** Every tool result, recovery notes included, is scrubbed of held secrets. */
@@ -537,7 +555,8 @@ export class BrowserRuntime {
           .then((result) => firstText(result).trim(), (error: unknown) => { if (error instanceof TransportError) throw error; return ""; });
         if (toolName === "agent_browser_eval" && await this.holds.refuses(session, pageUrl)) return { isError: true, content: [{ type: "text", text: SECRET_ON_PAGE }] };
         // Launch and session parameters OMB owns never reach the engine from a call.
-        const request = method === "tools/call" ? this.pageSizes.callArguments(session, stripHarnessOwnedArguments(params)) : params;
+        let request = method === "tools/call" ? stripHarnessOwnedArguments(params) : params;
+        if (method === "tools/call" && !usesLightpanda(spec.env)) request = this.pageSizes.callArguments(session, request);
         const args = (request as { arguments?: unknown } | null)?.arguments;
         const call: StepCall | null = this.steps && method === "tools/call" && toolName !== undefined ? {
           session, spec, tool: toolName, args: args && typeof args === "object" ? args as Record<string, unknown> : {}, ctx,

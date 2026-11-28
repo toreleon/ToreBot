@@ -4,11 +4,11 @@ import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { promisify } from "node:util";
 import type { PageSize } from "./browser-page-size.ts";
-import { attachesToChrome, browserRuntimeEnv, type BrowserRuntime } from "./browser-runtime.ts";
+import { attachesToChrome, browserRuntimeEnv, usesLightpanda, type BrowserRuntime } from "./browser-runtime.ts";
 import { closeBrowserSession } from "./browser-engine.ts";
 import { DialogWatch, localDevToolsUrl } from "./browser-dialogs.ts";
 import type { Cdp, CdpListeners } from "./browser-sites.ts";
-import { relay } from "./browser-relay.ts";
+import { relay, relayFrame } from "./browser-relay.ts";
 import { HOLD_LIMITS, HoldClock, type HoldLimits } from "./browser/hold.ts";
 import { BrowserLiveError, INPUT_BATCH_LIMIT, integer, number, object, parseBrowserLiveAction, RequestOnce, text, type ObjectValue } from "./browser/live-action.ts";
 import { EngineProgress, engineDaemonAlive, statusReadMs } from "./browser/live-start.ts";
@@ -32,6 +32,7 @@ const INPUT_RELAY = { timeoutMs: 30_000, maxBytes: 65_536 };
  * held a Cloud's panel to a few frames a second. */
 const FRAME_WINDOW = 2;
 const ENDED_PROBE = { timeoutMs: 5_000, maxBytes: 65_536 };
+const PREVIEW_INTERVAL_MS = 1_000;
 /** What a view hears when its browser closed unused: it stops, where reconnecting would start the browser again. */
 export const BROWSER_ASLEEP_ERROR = { type: "error", retryable: false, asleep: true, message: "This browser closed after it sat unused, to save memory. Reconnect to open it again." };
 /** What a view hears while its browser cannot show it yet; it keeps waiting. */
@@ -189,6 +190,7 @@ interface Viewer extends OpenOptions {
   unacked: Map<number, number>;
   hiddenFrame?: ObjectValue;
   pendingFrame?: ObjectValue;
+  preview?: { seq: number; picture?: string; timer?: NodeJS.Timeout };
   pendingActions: number;
   /** Raw keys down in the page, by code (or key) to the key name a key-up needs. */
   pressedKeys: Map<string, string>;
@@ -320,10 +322,43 @@ export class BrowserLive {
     if (viewer.blocked) { viewer.pendingFrame = frame; return; }
     viewer.pendingFrame = undefined;
     viewer.unacked.set(frame.seq as number, Date.now());
-    viewer.frameSeq = frame.seq as number;
+    if (!viewer.preview) viewer.frameSeq = frame.seq as number;
     this.send(viewer, frame);
     if (viewer.closed) return;
     try { this.release(viewer); } catch { this.close(viewer); }
+  }
+
+  private previewReady(viewer: Viewer): boolean {
+    const holder = this.runtime.heldBy(viewer.session);
+    return this.current(viewer) && (!holder || holder === viewer.person) && !viewer.restarting && !viewer.blocked
+      && viewer.pendingActions === 0 && viewer.unacked.size < FRAME_WINDOW;
+  }
+
+  private startPreview(viewer: Viewer, preview: NonNullable<Viewer["preview"]>): void {
+    const capture = async () => {
+      if (!this.previewReady(viewer)) return;
+      const { png } = await this.runtime.previewFrame(viewer.session,
+        () => relayFrame({ command: viewer.spec.command, env: viewer.spec.env ?? {} }, viewer.session, Math.floor(MAX_FRAME * 3 / 4)),
+        viewer.person,
+      );
+      if (png === preview.picture || !this.previewReady(viewer)) return;
+      const header = Buffer.from(png.slice(0, 32), "base64");
+      if (header.length !== 24 || header.toString("ascii", 12, 16) !== "IHDR") return;
+      const frame = normalizeBrowserLiveMessage({
+        type: "frame", seq: ++preview.seq, data: png,
+        metadata: { deviceWidth: header.readUInt32BE(16), deviceHeight: header.readUInt32BE(20) },
+      });
+      if (!frame) return;
+      preview.picture = png;
+      this.frame(viewer, frame);
+    };
+    const tick = () => {
+      if (!this.current(viewer)) { this.close(viewer, true, true); return; }
+      void capture().catch(() => undefined).finally(() => {
+        if (!viewer.closed) preview.timer = setTimeout(tick, PREVIEW_INTERVAL_MS).unref();
+      });
+    };
+    tick();
   }
 
   /** Lets upstream send its next frame while the view has room for it. */
@@ -360,6 +395,7 @@ export class BrowserLive {
     this.requests.forget(viewer.id);
     if (viewer.requested) this.fit(viewer.session);
     clearTimeout(viewer.heartbeat); clearTimeout(viewer.drainTimer);
+    clearTimeout(viewer.preview?.timer);
     viewer.socket?.close();
     viewer.hiddenFrame = undefined; viewer.pendingFrame = undefined; viewer.unacked.clear();
     this.unwatchDialogs(viewer);
@@ -374,8 +410,11 @@ export class BrowserLive {
   /** The page fills the panel of the view that asked last, once the bot's running call ends; with no view left, the bot's next call gives it the standard size. */
   private fit(session: string, fresh = false): void {
     const latest = [...this.viewers.values()].filter((viewer) => viewer.session === session && viewer.requested)
-      .sort((a, b) => b.requested!.order - a.requested!.order)[0]?.requested;
-    void this.runtime.pageSizes.resize(session, latest ? { width: latest.width, height: latest.height } : null, fresh).catch(() => undefined);
+      .sort((a, b) => b.requested!.order - a.requested!.order)[0];
+    const size = latest?.requested;
+    const panel = size ? { width: size.width, height: size.height } : null;
+    const resize = latest?.preview ? this.runtime.pageSizes.resize(session, panel, fresh, true) : this.runtime.pageSizes.resize(session, panel, fresh);
+    void resize.catch(() => undefined);
   }
 
   /** Its person holds the browser, from this view or another of theirs. */
@@ -736,6 +775,7 @@ export class BrowserLive {
     }
     const viewer: Viewer = { ...options, id: randomUUID(), person: options.person ?? options.owner, closed: false, blocked: false, pendingActions: 0, restarting: false, pressedKeys: new Map(), pressedButtons: new Set(), pointer: { x: 0, y: 0 }, unacked: new Map(), waiting: false, abort: new AbortController(), unwatch: () => {}, target: null,
       page: new LivePage(() => this.dialogs.get(options.session)?.watch, () => viewer.target) };
+    if (usesLightpanda(options.spec.env)) viewer.preview = { seq: 0 };
     if (!this.current(viewer)) throw new BrowserLiveError("This browser view is no longer available.", 409);
     // A view that opens while another holds the browser leaves the holder's page as it is.
     if (options.size && !this.runtime.heldBy(options.session)) viewer.requested = { ...options.size, order: ++this.order };
@@ -752,13 +792,13 @@ export class BrowserLive {
       if (!this.current(viewer)) throw new BrowserLiveError("This browser view is no longer available.", 409);
       viewer.port = port;
       this.fit(viewer.session, true);
-      await this.watchDialogs(viewer);
+      if (!viewer.preview) await this.watchDialogs(viewer);
       if (!this.current(viewer)) throw new BrowserLiveError("This browser view is no longer available.", 409);
       const socket = new WebSocket(`ws://127.0.0.1:${port}/?pacing=ack&maxFps=15`);
       viewer.socket = socket;
       this.startEvents(viewer);
       viewer.waiting = false;
-      this.send(viewer, { type: "ready", viewerId: viewer.id, inputBatch: INPUT_BATCH_LIMIT });
+      this.send(viewer, { type: "ready", viewerId: viewer.id, inputBatch: INPUT_BATCH_LIMIT, ...(viewer.preview ? { preview: true } : {}) });
       this.control(viewer.session);
       socket.addEventListener("message", (event) => {
         if (!this.current(viewer)) { this.close(viewer, true, true); return; }
@@ -772,7 +812,7 @@ export class BrowserLive {
         if (!message) { if (raw?.type === "frame") this.close(viewer); return; }
         const heldBy = this.runtime.heldBy(viewer.session);
         if (heldBy && heldBy !== viewer.person && ["tabs", "url"].includes(String(message.type))) return;
-        if (message.type === "frame") this.frame(viewer, message);
+        if (message.type === "frame") { if (!viewer.preview) this.frame(viewer, message); }
         else this.send(viewer, message);
       });
       socket.addEventListener("error", () => { if (!viewer.restarting) { this.send(viewer, { type: "error", retryable: true, message: "The browser stream disconnected." }); this.close(viewer); } });
@@ -786,6 +826,7 @@ export class BrowserLive {
         socket.addEventListener("open", () => { clearTimeout(timer); socket.removeEventListener("error", failed); socket.removeEventListener("close", failed); resolve(); }, { once: true });
       });
       if (!this.current(viewer)) { this.close(viewer); return; }
+      if (viewer.preview) this.startPreview(viewer, viewer.preview);
       viewer.heartbeat = setInterval(() => {
         const oldest = viewer.unacked.values().next().value;
         if (!this.current(viewer) || (oldest !== undefined && Date.now() - oldest > 2 * HEARTBEAT_MS)) { this.close(viewer, true, true); return; }
@@ -880,6 +921,7 @@ export class BrowserLive {
       finally { this.control(viewer.session); }
     }
     if (!this.controlling(viewer)) throw this.refusal(viewer, "Browser control changed. Try again.");
+    if (viewer.preview && action.type !== "command") throw new BrowserLiveError("Use the agent to interact with the Lightpanda page.", 409);
     this.clock(viewer.session).used();
     if (action.type === "dialog") {
       const watch = this.dialogs.get(viewer.session)?.watch;

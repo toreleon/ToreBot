@@ -189,6 +189,7 @@ export function StreamSurface(props: {
   /** Page input and toolbar commands, through the panel's control rules. */
   readonly input: (input: PreviewStreamInput) => void;
   readonly label?: string;
+  readonly readOnly?: boolean;
   readonly onClient?: (client: PreviewStreamClient | null) => void;
   readonly onControl?: (control: PreviewStreamControl | null) => void;
   readonly onMessage?: (message: Readonly<Record<string, unknown>>) => void;
@@ -248,7 +249,7 @@ export function StreamSurface(props: {
   const dismiss = (id: number) => setNotices((current) => current.filter((notice) => notice.id !== id));
 
   const send = useCallback((message: PreviewStreamInput) => {
-    propsRef.current.input(message);
+    if (!propsRef.current.readOnly) propsRef.current.input(message);
   }, []);
 
   const clearInput = useCallback(() => {
@@ -289,7 +290,7 @@ export function StreamSurface(props: {
   const pagePoint = useCallback((clientX: number, clientY: number, clamp: boolean): PagePoint | null => {
     const canvas = canvasRef.current;
     const viewport = viewportRef.current;
-    if (!canvas || !viewport || !hasFrameRef.current || !operable(controlRef.current)) return null;
+    if (propsRef.current.readOnly || !canvas || !viewport || !hasFrameRef.current || !operable(controlRef.current)) return null;
     return mapToPage(canvas.getBoundingClientRect(), canvas, viewport, clientX, clientY, clamp);
   }, []);
 
@@ -308,7 +309,7 @@ export function StreamSurface(props: {
     const press = earlyPressRef.current;
     const canvas = canvasRef.current;
     const viewport = viewportRef.current;
-    if (!press || !canvas || !viewport || !hasFrameRef.current || controlRef.current === null) return;
+    if (propsRef.current.readOnly || !press || !canvas || !viewport || !hasFrameRef.current || controlRef.current === null) return;
     earlyPressRef.current = null;
     if (performance.now() - press.at > EARLY_PRESS_MS || !operable(controlRef.current)) return;
     const point = mapToPage(canvas.getBoundingClientRect(), canvas, viewport, press.clientX, press.clientY, false);
@@ -382,13 +383,14 @@ export function StreamSurface(props: {
     if (hostSetup || !capKnown || !cap || !canvas || !size) return;
     hasFrameRef.current = false;
     setPainted(false);
-    const painter = createPreviewFramePainter(canvas, () => {
+    const makePainter = () => createPreviewFramePainter(canvas, () => {
       if (hasFrameRef.current) return;
       hasFrameRef.current = true;
       setPainted(true);
       propsRef.current.onFirstFrame?.();
       sendEarlyPress();
     });
+    let painter = makePainter();
     const setControlState = (next: PreviewStreamControl | null) => {
       const previous = controlRef.current;
       controlRef.current = next;
@@ -412,7 +414,7 @@ export function StreamSurface(props: {
     const client = connect(
       { maxWidth: cap.width, maxHeight: cap.height, width: size.width, height: size.height },
       {
-        onFrame: (jpeg) => painter.paint(jpeg),
+        onFrame: (bytes, format) => painter.paint(bytes, format),
         onProbe: (result) => {
           if (controlRef.current?.controller !== "you") return;
           lastProbeRef.current = { ...result, at: performance.now() };
@@ -462,6 +464,10 @@ export function StreamSurface(props: {
           setConnected(next);
           propsRef.current.onConnectedChange?.(next);
           if (next) return;
+          painter.stop();
+          painter = makePainter();
+          hasFrameRef.current = false;
+          setPainted(false);
           setFileChooser(null);
           setSelect(null);
           setAuthPrompt(null);
@@ -682,17 +688,17 @@ export function StreamSurface(props: {
   const you = control?.controller === "you";
 
   return (
-    <div className={`relative flex min-h-0 flex-1 flex-col overflow-hidden ${props.className ?? ""}`} data-browser-surface>
+    <div className={`relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${props.className ?? ""}`} data-browser-surface>
       <div className="relative min-h-0 flex-1">
         <canvas
           ref={canvasRef}
-          aria-hidden="true"
-          className="block size-full touch-none object-contain"
-          style={{ cursor: operable(control) ? (you ? cursor : "default") : "not-allowed" }}
-          onPointerDown={handlePointer}
-          onPointerMove={handlePointer}
-          onPointerUp={handlePointer}
-          onPointerCancel={handlePointer}
+          {...(props.readOnly ? { role: "img", "aria-label": props.label } : { "aria-hidden": true })}
+          className={`block size-full object-contain ${props.readOnly ? "" : "touch-none"}`}
+          style={{ cursor: props.readOnly ? "default" : operable(control) ? (you ? cursor : "default") : "not-allowed" }}
+          onPointerDown={props.readOnly ? undefined : handlePointer}
+          onPointerMove={props.readOnly ? undefined : handlePointer}
+          onPointerUp={props.readOnly ? undefined : handlePointer}
+          onPointerCancel={props.readOnly ? undefined : handlePointer}
           // Keeps focus in the page input below and stops native text selection.
           onMouseDown={(event) => event.preventDefault()}
           onContextMenu={(event) => event.preventDefault()}
@@ -709,7 +715,7 @@ export function StreamSurface(props: {
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
-          disabled={!operable(control)}
+          disabled={props.readOnly || !operable(control)}
           defaultValue={INPUT_SENTINEL}
           // The caret must sit after the sentinel for a deletion to have something to delete.
           onFocus={(event) => resetInput(event.currentTarget)}

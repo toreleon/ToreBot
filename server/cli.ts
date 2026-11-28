@@ -29,6 +29,8 @@ import { reportableServerVersion, serverVersion } from "./environment.ts";
 import { resolveLoopbackTrust } from "./request-auth.ts";
 import { CRASH_EXIT_CODE, crashed, restartLine, restartPolicy } from "./restart.ts";
 import { writeFileAtomic } from "./atomic.ts";
+import { browserEngineConfigSchema } from "./browser/config.ts";
+import { readConfigFile } from "./config-backup.ts";
 import { ensureCaddy, normalizeDomainOption, startCaddy, type RunningCaddy } from "./caddy.ts";
 import { runServiceCommand } from "./service-cli.ts";
 import { runSentinelCli } from "./sentinel/cli.ts";
@@ -565,22 +567,30 @@ export async function runLogout(options: CliOptions, io: CliIo = defaultIo()): P
   return 0;
 }
 
+function lightpandaConfigured(dataDir: string): boolean {
+  const config = readConfigFile(join(dataDir, "config.json"));
+  if (config.state !== "ok") return false;
+  const engine = browserEngineConfigSchema.safeParse(config.value.browserEngine);
+  return engine.success && engine.data.engine === "lightpanda";
+}
+
 export async function runBrowser(options: CliOptions, io: CliIo = defaultIo()): Promise<number> {
-  const { browserEngineStatus, describeBrowserEngine, ensureChrome, installAgentBrowserBinary, resolveAgentBrowserBinary } = await import("./browser-engine.ts");
-  const status = browserEngineStatus({ dataDir: options.dataDir });
+  const { browserEngineStatus, describeBrowserEngine, ensureChrome, ensureLightpandaBinary, installAgentBrowserBinary, lightpandaEngineStatus, resolveAgentBrowserBinary } = await import("./browser-engine.ts");
+  const lightpanda = lightpandaConfigured(options.dataDir);
+  const status = (lightpanda ? lightpandaEngineStatus : browserEngineStatus)({ dataDir: options.dataDir });
   if (options.browserAction === "status") {
-    io.log(describeBrowserEngine(status, status.kind === "ready" ? new (await import("./browser/chrome/launcher.ts")).ChromeLauncher({ dataDir: options.dataDir }).describe() : undefined));
+    io.log(describeBrowserEngine(status, !lightpanda && status.kind === "ready" ? new (await import("./browser/chrome/launcher.ts")).ChromeLauncher({ dataDir: options.dataDir }).describe() : undefined));
     if (status.kind !== "ready" && status.installable) io.log("install it with:  openmausbot browser install");
     return status.kind === "ready" ? 0 : 1;
+  }
+  if (status.kind !== "ready" && !status.installable) {
+    io.error(status.reason);
+    return 1;
   }
   let binary = resolveAgentBrowserBinary({ dataDir: options.dataDir });
   if (binary) {
     io.log(`agent-browser is already here: ${binary}`);
   } else {
-    if (status.kind !== "ready" && !status.installable) {
-      io.error(status.reason);
-      return 1;
-    }
     try {
       binary = await installAgentBrowserBinary({ dataDir: options.dataDir, log: io.log });
     } catch (error) {
@@ -590,14 +600,15 @@ export async function runBrowser(options: CliOptions, io: CliIo = defaultIo()): 
     io.log(`installed ${binary}`);
   }
   try {
-    await ensureChrome(binary, { withDeps: options.withDeps === true, log: io.log });
+    if (lightpanda) await ensureLightpandaBinary({ dataDir: options.dataDir, log: io.log });
+    else await ensureChrome(binary, { withDeps: options.withDeps === true, log: io.log });
   } catch (error) {
-    io.error(`Chrome is not ready: ${message(error)}`);
-    if (process.platform === "linux" && !options.withDeps) io.error(`on Linux, install Chrome's system libraries with: sudo ${cliCommand("browser install --with-deps")}, then retry ${cliCommand("browser install")} as the user running serve`);
+    io.error(`${lightpanda ? "Lightpanda" : "Chrome"} is not ready: ${message(error)}`);
+    if (!lightpanda && process.platform === "linux" && !options.withDeps) io.error(`on Linux, install Chrome's system libraries with: sudo ${cliCommand("browser install --with-deps")}, then retry ${cliCommand("browser install")} as the user running serve`);
     return 1;
   }
   io.log("browser installed for this user and data directory; run serve as the same user, then turn it on in Settings → Desktops & browser and for each bot");
-  if (process.platform === "linux" && options.withDeps) io.log(`if serve runs as another user, run ${cliCommand("browser install")} from that user's login shell too`);
+  if (!lightpanda && process.platform === "linux" && options.withDeps) io.log(`if serve runs as another user, run ${cliCommand("browser install")} from that user's login shell too`);
   return 0;
 }
 
@@ -667,7 +678,7 @@ async function planTunnel(options: CliOptions, log: (line: string) => void, reco
 }
 
 export async function runServe(options: CliOptions, log: (line: string) => void = console.log): Promise<number> {
-  const { browserEngineStatus, describeBrowserEngine } = await import("./browser-engine.ts");
+  const { browserEngineStatus, describeBrowserEngine, lightpandaEngineStatus } = await import("./browser-engine.ts");
   if (await serverUp(options.port)) {
     console.error(`something already answers on http://127.0.0.1:${options.port}; use ${cliCommand("pair")} against it, or --port for a second server`);
     return 1;
@@ -859,7 +870,8 @@ export async function runServe(options: CliOptions, log: (line: string) => void 
       if (options.open !== false && !await openDashboard(options.port)) log(`Open http://127.0.0.1:${options.port} in a browser on this computer.`);
     } else {
       log(`data: ${options.dataDir}`);
-      log(describeBrowserEngine(browserEngineStatus({ dataDir: options.dataDir })));
+      const browserStatus = lightpandaConfigured(options.dataDir) ? lightpandaEngineStatus : browserEngineStatus;
+      log(describeBrowserEngine(browserStatus({ dataDir: options.dataDir })));
     }
     const reach = route && origin && route !== "lan" ? await waitForReach(options.port, origin, route === "public-url" ? 3_000 : 15_000) : undefined;
     if (route && origin) for (const line of reachLines(route, origin, options.port, prefix, reach)) log(line);

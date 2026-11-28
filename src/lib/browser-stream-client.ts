@@ -249,9 +249,11 @@ export interface PreviewStreamTarget {
   readonly interactive?: boolean;
 }
 
+export type BrowserFrameFormat = "jpeg" | "png";
+
 export interface PreviewStreamEvents {
-  /** One complete JPEG frame. */
-  readonly onFrame: (jpeg: ArrayBuffer) => void;
+  /** One complete frame, JPEG by default. */
+  readonly onFrame: (bytes: ArrayBuffer, format?: BrowserFrameFormat) => void;
   readonly onViewport: (viewport: PreviewStreamViewport) => void;
   readonly onProbe?: (probe: PreviewStreamProbe) => void;
   /** The agent's cursor moved to, or clicked at, a page point. */
@@ -510,7 +512,7 @@ export function createPreviewStreamClient(
 }
 
 export interface PreviewFramePainter {
-  readonly paint: (jpeg: ArrayBuffer) => void;
+  readonly paint: (bytes: ArrayBuffer, format?: BrowserFrameFormat) => void;
   readonly stop: () => void;
 }
 
@@ -522,10 +524,10 @@ export function createPreviewFramePainter(
   const context = canvas.getContext("2d");
   let stopped = false;
   let decoding = false;
-  let waiting: ArrayBuffer | null = null;
-  const draw = (jpeg: ArrayBuffer) => {
+  let waiting: { bytes: ArrayBuffer; format: BrowserFrameFormat } | null = null;
+  const draw = ({ bytes, format }: NonNullable<typeof waiting>) => {
     decoding = true;
-    void createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }))
+    void createImageBitmap(new Blob([bytes], { type: `image/${format}` }))
       .then((bitmap) => {
         if (stopped || !context) {
           bitmap.close();
@@ -549,10 +551,11 @@ export function createPreviewFramePainter(
       });
   };
   return {
-    paint: (jpeg) => {
+    paint: (bytes, format = "jpeg") => {
       if (stopped) return;
-      if (decoding) waiting = jpeg;
-      else draw(jpeg);
+      const frame = { bytes, format };
+      if (decoding) waiting = frame;
+      else draw(frame);
     },
     stop: () => {
       stopped = true;

@@ -9,7 +9,7 @@ import type { Audience } from "../audience.ts";
 import type { CloudLendingRefusal } from "../cloud-lending.ts";
 import type { AppConfig } from "../config.ts";
 import { browserEngineAttachCdpUrl, browserProfilePartitionId, browserProfilePartitionTarget, builtInBrowserEnabled, DATA_DIR } from "../config.ts";
-import { BrowserRuntime, TransportError, attachesToChrome, browserRuntimeEnv, formatBrowserTiming } from "../browser-runtime.ts";
+import { BrowserRuntime, TransportError, attachesToChrome, browserRuntimeEnv, formatBrowserTiming, usesLightpanda } from "../browser-runtime.ts";
 import { RelayTimeout, relay, relayCommand, relayInput } from "../browser-relay.ts";
 import { browserSteps } from "../browser-steps.ts";
 import { BrowserLive } from "../browser-live.ts";
@@ -24,6 +24,8 @@ import {
   clearBrowserSessionState,
   closeBrowserSession,
   browserEngineStatus,
+  lightpandaEngineStatus,
+  pinnedLightpandaPath,
   inRunningBrowser,
   browserSessionId, isTemporaryBrowserSession, browserProfileDirectory,
   noteBrowserEngineUnavailable,
@@ -146,10 +148,10 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     applyViewport: (spec, size) => setBrowserViewport(spec.command, spec.env, size),
     // A browser a person's view started counts toward the limit too. It is not refused, so a bot's next new one waits.
     launch: {
-      ready: (spec) => chromeLauncher.ready(spec),
+      ready: (spec) => usesLightpanda(spec.env) ? Promise.resolve() : chromeLauncher.ready(spec),
       started: (session, spec) => {
         if (!attachesToChrome(spec.env ?? {})) browserRoom.entered(session);
-        return chromeLauncher.started(session, spec);
+        return usesLightpanda(spec.env) ? Promise.resolve() : chromeLauncher.started(session, spec);
       },
       stopped: (session) => chromeLauncher.stopped(session),
     },
@@ -444,13 +446,16 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     return Boolean(profileId) && (myChromeAvailable() || lentChrome !== undefined)
       && cfg.browserProfiles?.some((profile) => profile.id === profileId && profile.browser === "chrome") === true;
   }
+  function usesInteractiveChrome(profileId: string | undefined): boolean {
+    return cfg.browserProfiles?.some((profile) => profile.id === profileId && profile.browser === "chromium") === true;
+  }
   function browserSessionSpec(binaryPath: string, session: string, profile: string | undefined, egressPort?: number, cdpUrl?: string) {
     const attachCdpUrl = cdpUrl ?? browserEngineAttachCdpUrl(cfg);
     const locale = browserLanguage(process.env, deps.language?.());
     return agentBrowserIntegration({
       binaryPath, session, encryptionKey: browserEngineEncryptionKey(), persistent: profile !== "guest", egressPort,
       env: { ...process.env, PATH: augmentedPath(), ...(locale ? { OMB_BROWSER_LANG: locale } : {}) },
-      launcher: chromeLauncher.env(),
+      ...(onLightpanda(profile) ? { lightpandaPath: pinnedLightpandaPath() } : { launcher: chromeLauncher.env() }),
       ...(usesMyChrome(profile) ? { attach: attachCdpUrl ? { cdpUrl: attachCdpUrl } : {} } : {}),
     });
   }
@@ -460,7 +465,16 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   }
   /** The new engine runs a bot's browser when the flag is on, except in the person's own Chrome. */
   function onChrome(profile: string | undefined): boolean {
-    return browserEngineKind(cfg) === "chrome" && !usesMyChrome(browserProfileIdOf(profile));
+    const profileId = browserProfileIdOf(profile);
+    return usesInteractiveChrome(profileId) || (browserEngineKind(cfg) === "chrome" && !usesMyChrome(profileId));
+  }
+  function onLightpanda(profile: string | undefined): boolean {
+    return browserEngineKind(cfg) === "lightpanda" && !usesMyChrome(profile) && !usesInteractiveChrome(profile);
+  }
+  function builtInAgentStatus(profile?: string): ReturnType<typeof browserEngineStatus> {
+    if (!onLightpanda(profile)) return browserEngineStatus();
+    if (boxed) return { kind: "unavailable", reason: "Lightpanda is unavailable in the Chrome sandbox.", installable: false };
+    return lightpandaEngineStatus();
   }
   function chromeSpec(botId: string, profile: string | undefined, audience: Audience): { session: string; spec: ReturnType<ChromeEngine["spec"]> } {
     const suffix = noted(audience);
@@ -495,7 +509,7 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   }));
   /** Chrome for the new engine, the installed agent-browser otherwise. */
   function browserReady(profile: string | undefined): boolean {
-    return onChrome(profile) ? chromeEngine.summary().kind === "engine" : browserEngineStatus().kind === "ready";
+    return onChrome(profile) ? chromeEngine.summary().kind === "engine" : builtInAgentStatus(browserProfileIdOf(profile)).kind === "ready";
   }
   function turnIntegration(botId: string, session: string, turn: { threadId: string; generation: string }) {
     const token = mintInternalCapability({ botId, ...turn, browserSession: session,
@@ -515,7 +529,7 @@ export function createBrowserHost(deps: BrowserHostDeps) {
       usedBrowserSessions.set(session, spec);
       return { profile: partitionId, session, spec, integration: turn ? turnIntegration(botId, session, turn) : spec };
     }
-    const status = browserEngineStatus();
+    const status = builtInAgentStatus(browserProfileId);
     if (status.kind !== "ready") {
       noteBrowserEngineUnavailable(status);
       return null;
@@ -524,7 +538,7 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     const cdpUrl = lentChromeSession(browserProfileId) ? await lentChromeDoor(session) : undefined;
     const spec = browserSessionSpec(status.binaryPath, session, browserProfileId, usesMyChrome(browserProfileId) ? undefined : await browserEgress.open(session), cdpUrl);
     usedBrowserSessions.set(session, spec);
-    await prepareBrowserSessionState(status.binaryPath, session, { env: spec.env, persistent: profile !== "guest" && !attachesToChrome(spec.env), isCurrent: () => {
+    await prepareBrowserSessionState(status.binaryPath, session, { env: spec.env, persistent: spec.env.AGENT_BROWSER_RESTORE_SAVE === "auto", isCurrent: () => {
       const current = store.bot(botId);
       return !!current && current.browser !== false && builtInBrowserEnabled(cfg)
         && currentBrowserSession(current.id, current.browserProfile, audience) === session
@@ -536,12 +550,12 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   /** A bot's browser as it runs or would run now, without preparing it; null while its engine is not installed. */
   async function currentBrowserSpec(botId: string, profile: string | undefined, audience: Audience = "team"): Promise<{ session: string; spec: Spec } | null> {
     if (onChrome(profile)) return chromeSpec(botId, profile, audience);
-    const engine = browserEngineStatus();
+    const profileId = browserProfileIdOf(profile);
+    const engine = builtInAgentStatus(profileId);
     if (engine.kind !== "ready") return null;
     const session = currentBrowserSession(botId, profile, audience);
     const used = usedBrowserSessions.get(session);
     if (used) return { session, spec: used };
-    const profileId = browserProfileIdOf(profile);
     const cdpUrl = lentChromeSession(profileId) ? await lentChromeDoor(session) : undefined;
     return { session, spec: browserSessionSpec(engine.binaryPath, session, profileId, usesMyChrome(profileId) ? undefined : await browserEgress.open(session), cdpUrl) };
   }
@@ -554,11 +568,16 @@ export function createBrowserHost(deps: BrowserHostDeps) {
     return { engine: (args) => inRunningBrowser(spec.command, env, args), ...relayInput(spec, session) };
   }
   function browserSystemPrompt(profile: string | undefined): string {
+    if (onLightpanda(browserProfileIdOf(profile))) {
+      return BUILT_IN_BROWSER_SYSTEM_PROMPT + " Your browser runs Lightpanda. Use accessibility snapshots and DOM controls to interact with pages. Screenshots are PNG previews of page content. Sign-ins last for the running session.";
+    }
     return onChrome(profile) ? CHROME_BROWSER_SYSTEM_PROMPT : BUILT_IN_BROWSER_SYSTEM_PROMPT;
   }
   /** The signed-in sites list reads agent-browser's saved state, which My Chrome and the new browser do not keep. */
   function signedInSitesRefusal(profile: string | undefined): string | null {
     if (usesMyChrome(profile)) return "This profile uses your own Chrome. Sign in and out of sites there.";
+    if (usesInteractiveChrome(profile)) return "Manage this profile's sign-ins in its Chrome window.";
+    if (onLightpanda(profile)) return "Lightpanda keeps sign-ins for the running session.";
     return onChrome(profile) ? "The new browser does not list signed-in sites yet. Sign out in the browser itself, or turn off New browser in Settings." : null;
   }
   async function closeBrowser(session: string, spec: Spec): Promise<boolean> {
@@ -755,7 +774,7 @@ export function createBrowserHost(deps: BrowserHostDeps) {
       ...(engine === "chrome" ? { ...chromeEngine.summary(), myChrome: agentBrowser.myChrome, ...lentChromeSummary(), engine } : { ...agentBrowser, engine }),
       ...(paneLink?.available && browserPaneWanted(cfg) ? { pane: true as const } : {}),
       ...(paneLink?.available && engine === "chrome" ? { cookieImport: true as const } : {}),
-      ...(engine !== "chrome" && agentBrowser.kind === "engine" && chromeLauncher.runsShellForWantOfChrome() ? { noChrome: true as const } : {}),
+      ...(engine === "agent-browser" && agentBrowser.kind === "engine" && chromeLauncher.runsShellForWantOfChrome() ? { noChrome: true as const } : {}),
       ...serverSites,
       ...(proxyConfigured ? { proxyConfigured: true } : {}),
       ...(proxySaved ? { proxySaved: true } : {}),
@@ -765,7 +784,7 @@ export function createBrowserHost(deps: BrowserHostDeps) {
   return {
     browserRuntime, browserLive, browserRoom, usedBrowserSessions, browserSweep, temporaryBrowserSessions, browserIdleMs: idleMs,
     currentBrowserSession, forgetTemporaryBrowser, myChromeAvailable, lentChromeSummary, usesMyChrome, browserSessionSpec, browserIntegration,
-    browserReady, currentBrowserSpec, loginInput, browserSystemPrompt, signedInSitesRefusal, closeBrowser, browserEngineSwitched,
+    browserReady, builtInAgentStatus, currentBrowserSpec, loginInput, browserSystemPrompt, signedInSitesRefusal, closeBrowser, browserEngineSwitched,
     eraseDeletedBrowser, engineSummary, engineBrowsers, browserAudience, browserSessionsOf, signedInSitesTarget, uploadPaths,
     eraseAudienceBrowsers, browserOwners, closeCapBrowsers,
   };

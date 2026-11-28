@@ -9,7 +9,7 @@ import { EFFORT_LEVELS } from "../../shared/wire.ts";
 import { DEFAULT_WINDOW_MINUTES } from "../cache-keepwarm.ts";
 import { botsTowardLimit } from "../../shared/bot-limit.ts";
 import { parseSocks5Proxy } from "../browser/egress/policy.ts";
-import { CONFIG_PATCH_FIELDS as F, MAX_THREAD_EVENT_LOG_BYTES, MIN_THREAD_EVENT_LOG_BYTES } from "../config.ts";
+import { browserProfileBrowserSchema, CONFIG_PATCH_FIELDS as F, MAX_THREAD_EVENT_LOG_BYTES, MIN_THREAD_EVENT_LOG_BYTES, type BrowserProfile } from "../config.ts";
 import { display, withoutKeys, type RegistryDeps, type SettingEntry, type Where, type WritableSpec } from "./registry.ts";
 
 /** Security: what a bot or card reads of a section never carries a key, token, secret or password field. */
@@ -19,7 +19,9 @@ const visible = (value: unknown): unknown => (value && typeof value === "object"
 const fields = (value: object) => Object.entries(value).map(([field, inner]) => `${field} ${display(inner) || "cleared"}`).join(", ");
 const quoted = (text: string) => `"${text.length > 160 ? `${text.slice(0, 160)}…` : text}"`;
 const nonEmpty = <T extends z.ZodType<object>>(schema: T) => schema.refine((value) => Object.keys(value).length > 0, "name at least one field");
-type BrowserProfileChange = { id?: string; name: string; browser?: "chrome" };
+type BrowserProfileChange = { id?: string; name: string; browser?: BrowserProfile["browser"] };
+const profileBrowserLabel = (browser: BrowserProfile["browser"]) => browser === "chrome" ? "your own running Chrome, with its logins"
+  : browser === "chromium" ? "interactive Chrome on this host" : "the built-in browser";
 const imageSlot = z.object({ provider: z.enum(IMAGE_PROVIDERS), model: z.string().trim().max(200).optional() }).strict();
 
 export function configEntries(deps: Pick<RegistryDeps, "cfg" | "saveConfig" | "bots" | "call" | "read" | "paused">, writable: (spec: WritableSpec) => SettingEntry): SettingEntry[] {
@@ -157,21 +159,21 @@ export function configEntries(deps: Pick<RegistryDeps, "cfg" | "saveConfig" | "b
     writable({
       id: "desktops.browserProfiles", label: "Browser profiles", help: "Named browser profiles bots use, each keeping its own logins. Send the full list; leave out id for a new one. Removing one deletes its logins, so only the user does that.",
       where: "browser", synonyms: ["browser profiles", "profiles", "my chrome", "logins"],
-      value: z.array(z.object({ id: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(), name: z.string().trim().min(1).max(40), browser: z.literal("chrome").optional() }).strict()).max(20),
-      allowed: '[{"id"?,"name","browser"?:"chrome"}]; "chrome" uses your own running Chrome',
+      value: z.array(z.object({ id: z.string().regex(/^[a-z0-9-]{1,80}$/).optional(), name: z.string().trim().min(1).max(40), browser: browserProfileBrowserSchema.optional() }).strict()).max(20),
+      allowed: '[{"id"?,"name","browser"?:"chrome"|"chromium"}]; "chrome" connects to My Chrome, "chromium" runs Chrome on this host',
       current: () => (cfg().browserProfiles ?? []).map(({ id, name, browser }) => ({ id, name, ...(browser ? { browser } : {}) })),
-      read: () => (cfg().browserProfiles ?? []).map((profile) => `${profile.id}: ${profile.name}${profile.browser ? " (your Chrome)" : ""}`).join("; "),
+      read: () => (cfg().browserProfiles ?? []).map((profile) => `${profile.id}: ${profile.name}${profile.browser === "chrome" ? " (your Chrome)" : profile.browser === "chromium" ? " (interactive Chrome)" : ""}`).join("; "),
       describe: (next: BrowserProfileChange[]) => {
         const current = cfg().browserProfiles ?? [];
         const gone = current.find((profile) => !next.some((wanted) => wanted.id === profile.id));
         if (gone) return { refusal: `Removing the browser profile "${gone.name}" deletes its saved logins, so only the user does that, in Settings → Desktops & browser. Send every current profile.` };
         const unknown = next.find((wanted) => wanted.id && !current.some((profile) => profile.id === wanted.id));
         if (unknown) return { refusal: `No browser profile has the id ${unknown.id}. Leave out id for a new profile.` };
-        const where = (profile: BrowserProfileChange) => (profile.browser ? "your own running Chrome, with its logins" : "the built-in browser");
         const lines = next.flatMap((wanted) => {
           const before = current.find((profile) => profile.id === wanted.id);
-          if (!before) return [`add the profile "${wanted.name}" on ${where(wanted)}`];
-          return [...(before.name !== wanted.name ? [`rename "${before.name}" to "${wanted.name}"`] : []), ...(Boolean(before.browser) !== Boolean(wanted.browser) ? [`move "${wanted.name}" to ${where(wanted)}`] : [])];
+          const where = profileBrowserLabel(wanted.browser);
+          if (!before) return [`add the profile "${wanted.name}" on ${where}`];
+          return [...(before.name !== wanted.name ? [`rename "${before.name}" to "${wanted.name}"`] : []), ...(before.browser !== wanted.browser ? [`move "${wanted.name}" to ${where}`] : [])];
         });
         return lines.length ? { change: `Browser profiles: ${lines.join("; ")}` } : { refusal: "That list is the same as the current one." };
       },

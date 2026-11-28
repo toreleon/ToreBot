@@ -137,6 +137,7 @@ export function NewBrowserSettings() {
   const state = useStoreSelector((s) => ({ config: s.config }), sameFields);
   const on = state.config?.browserEngine?.engine === "chrome";
   const { saving, error, save } = useConfigSave();
+  if (state.config?.browserEngine?.engine === "lightpanda") return null;
 
   return (
     <div data-testid="new-browser-settings" className="contents">

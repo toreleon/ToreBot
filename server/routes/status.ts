@@ -1,7 +1,8 @@
 import { readBotActivity } from "../activity.ts";
 import { activityCsv, activityEntries, flushAdminActivity, parseActivityWhat, readAdminActivityRange } from "../admin-activity.ts";
 import { loadBrand } from "../brand.ts";
-import { browserEngineStatus, ensureChrome, installAgentBrowserBinary, resolveAgentBrowserBinary } from "../browser-engine.ts";
+import { ensureChrome, ensureLightpandaBinary, installAgentBrowserBinary, resolveAgentBrowserBinary, type BrowserEngineStatus } from "../browser-engine.ts";
+import { browserEngineKind } from "../browser/config.ts";
 import { DATA_DIR, EVENTS_DIR, NATIVE_DIR, instanceConfigs, type AppConfig } from "../config.ts";
 import { boundRetentionDays, decisionsCsv, readDecisionRange, readDecisions, type DecisionRow } from "../decision-log.ts";
 import { doctorSummary } from "../doctor/start.ts";
@@ -25,6 +26,7 @@ import { PASS, type RouteHandler } from "./table.ts";
 export interface StatusRouteDeps {
   store: Pick<Store, "bot" | "bots" | "tasks" | "groupByThread">;
   cfg: AppConfig;
+  builtInAgentStatus(): BrowserEngineStatus;
   staticDir: string | null;
   sharedWorkspaceFullAccessEnabled(): boolean;
   adminActivityRecording(): boolean;
@@ -67,12 +69,15 @@ export function createStatusRoutes(deps: StatusRouteDeps): RouteHandler {
         return json(res, 415, { error: "content-type must be application/json" });
       }
       if (!browserEngineInstall.get()) {
-        const status = browserEngineStatus();
+        const status = deps.builtInAgentStatus();
         if (status.kind === "unavailable" && !status.installable) return json(res, 409, { error: status.reason });
+        const engine = browserEngineKind(cfg);
+        const log = (line: string) => console.log(line);
         browserEngineInstallError.set(null);
         browserEngineInstall.set((async () => {
-          const binary = resolveAgentBrowserBinary() ?? await installAgentBrowserBinary({ log: (line) => console.log(line) });
-          await ensureChrome(binary, { log: (line) => console.log(line) });
+          const binary = resolveAgentBrowserBinary() ?? await installAgentBrowserBinary({ log });
+          if (engine === "lightpanda") await ensureLightpandaBinary({ log });
+          else await ensureChrome(binary, { log });
         })().then(
           () => { browserEngineInstallError.set(null); },
           (error: unknown) => { browserEngineInstallError.set(error instanceof Error ? error.message : String(error)); },

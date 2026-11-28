@@ -24,6 +24,7 @@ export function BrowserProfilesManager({ bot, onProfileChanged, disabled = false
   const myChrome = state.config?.browserEngine?.myChrome === true;
   const myChromeOn = state.config?.browserEngine?.myChromeOn;
   const myChromeLendable = state.config?.browserEngine?.myChromeLendable === true;
+  const chromeOption = state.config?.browserEngine?.engine === "lightpanda" || profiles.some((profile) => profile.browser === "chromium");
   const bots = state.bots ?? [];
   const currentBot = bot ? bots.find((candidate) => candidate.id === bot.id) ?? bot : undefined;
   const [canManage, setCanManage] = useState<boolean | null>(null);
@@ -122,7 +123,8 @@ export function BrowserProfilesManager({ bot, onProfileChanged, disabled = false
     setBusy(true);
     setError("");
     try {
-      await save(profiles.map((candidate) => candidate.id === profile.id ? { ...candidate, browser: browser === "chrome" ? "chrome" : undefined } : candidate));
+      const choice = browser === "chrome" || browser === "chromium" ? browser : undefined;
+      await save(profiles.map((candidate) => candidate.id === profile.id ? { ...candidate, browser: choice } : candidate));
     } finally {
       setBusy(false);
     }
@@ -157,6 +159,11 @@ export function BrowserProfilesManager({ bot, onProfileChanged, disabled = false
   const usersOf = (profileId: string) => bots.filter((candidate) => candidate.browserProfile === profileId).map((candidate) => candidate.name);
   // On My Cloud a My Chrome profile keeps waiting for a lent Chrome, so it has no built-in sign-ins to list.
   const usesMyChrome = (profile: BrowserProfile | undefined) => profile?.browser === "chrome" && (myChrome || myChromeLendable);
+  const browserOptions = <>
+    <option value="">{t("settings.profiles.builtIn")}</option>
+    {chromeOption && <option value="chromium">{t("settings.profiles.interactiveChrome")}</option>}
+    <option value="chrome" disabled={!myChrome}>{t("settings.profiles.myChrome")}</option>
+  </>;
   const chromeNote = <>
     <p className="text-[11px] leading-relaxed text-ink-secondary">{t("settings.profiles.myChromeHint")}</p>
     {myChromeOn && <p className="text-[11px] leading-relaxed text-ink-secondary">{t("settings.profiles.myChromeLent", { name: myChromeOn.name, device: computerDeviceText(myChromeOn.device) })}</p>}
@@ -184,11 +191,10 @@ export function BrowserProfilesManager({ bot, onProfileChanged, disabled = false
                 message={<span className="flex flex-col gap-2 pt-1">
                   <span className="flex items-center gap-2">{t("settings.profiles.browserLabel")}
                     <Select size="sm" value={profile.browser ?? ""} disabled={locked} onChange={(event) => void setBrowser(profile, event.target.value)} aria-label={t("settings.profiles.browserLabel")}>
-                      <option value="">{t("settings.profiles.builtIn")}</option>
-                      <option value="chrome" disabled={!myChrome}>{t("settings.profiles.myChrome")}</option>
+                      {browserOptions}
                     </Select>
                   </span>
-                  {chrome ? chromeNote : <SignedInSites target={{ profile: profile.id }} sharedBy={users} disabled={locked} />}
+                  {chrome ? chromeNote : profile.browser !== "chromium" && <SignedInSites target={{ profile: profile.id }} sharedBy={users} disabled={locked} />}
                 </span>}>
                 <button type="button" disabled={locked} onClick={() => { setRenaming({ id: profile.id, name: profile.name }); setError(""); }} className="settings-quiet cursor-pointer">{t("settings.profiles.rename")}</button>
                 <button type="button" onClick={() => void remove(profile)} disabled={locked || Boolean(blocked)} title={blocked ?? t("settings.profiles.deleteTitle")} aria-label={`${t("common.delete")} ${profile.name}`} data-danger="" className="settings-quiet cursor-pointer">{t("common.delete")}</button>
@@ -240,7 +246,7 @@ export function BrowserProfilesManager({ bot, onProfileChanged, disabled = false
             {chromeNote}
             {!myChrome && <p className="text-[11px] leading-relaxed text-ink-secondary">{t("settings.profiles.myChromeShare")}</p>}
           </>
-            : (selected === "" || selectedProfile) && (
+            : (selected === "" || (selectedProfile && selectedProfile.browser !== "chromium")) && (
               <SignedInSites key={`${currentBot.id}:${selected}`} target={{ bot: currentBot.id }} scope={browserScope(state.config?.team, bot?.threadId)} sharedBy={selected ? usersOf(selected) : [currentBot.name]} disabled={locked} />
             )}
         </div>
@@ -283,11 +289,10 @@ export function BrowserProfilesManager({ bot, onProfileChanged, disabled = false
                     <label className="flex items-center gap-2 text-[12px] text-ink-secondary">
                       {t("settings.profiles.browserLabel")}
                       <Select size="sm" value={profile.browser ?? ""} disabled={locked} onChange={(event) => void setBrowser(profile, event.target.value)}>
-                        <option value="">{t("settings.profiles.builtIn")}</option>
-                        <option value="chrome" disabled={!myChrome}>{t("settings.profiles.myChrome")}</option>
+                        {browserOptions}
                       </Select>
                     </label>
-                    {chrome ? chromeNote : <SignedInSites target={{ profile: profile.id }} sharedBy={users} disabled={locked} />}
+                    {chrome ? chromeNote : profile.browser !== "chromium" && <SignedInSites target={{ profile: profile.id }} sharedBy={users} disabled={locked} />}
                   </div>
                 </div>
               );

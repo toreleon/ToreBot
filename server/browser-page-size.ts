@@ -20,7 +20,10 @@ export const MAX_PAGE_PIXELS = 1280 * 2560;
 
 /** The page that fills `panel` within MAX_PAGE_PIXELS, still at least a desktop wide. */
 export function streamedPage(panel: PageSize): PageSize {
-  const page = fillPage(panel);
+  return fitPixels(fillPage(panel));
+}
+
+function fitPixels(page: PageSize): PageSize {
   const pixels = page.width * page.height;
   if (pixels <= MAX_PAGE_PIXELS) return page;
   const scale = Math.sqrt(MAX_PAGE_PIXELS / pixels);
@@ -73,9 +76,9 @@ export class PageSizes {
    * The page a watching panel of `panel` CSS pixels needs, or the standard one (null). `fresh` sizes it even when this
    * server sized it so before, for a browser a view just started.
    */
-  resize(session: string, panel: PageSize | null, fresh = false): Promise<void> {
+  resize(session: string, panel: PageSize | null, fresh = false, preview = false): Promise<void> {
     const entry = this.#entry(session);
-    entry.wanted = panel ? streamedPage(panel) : BROWSER_VIEWPORT;
+    entry.wanted = panel ? (preview ? fitPixels(panel) : streamedPage(panel)) : BROWSER_VIEWPORT;
     if (fresh) entry.applied = null;
     if (!entry.applying && this.#behind(session, entry)) entry.applying = this.#follow(session, entry);
     return entry.applying ?? Promise.resolve();

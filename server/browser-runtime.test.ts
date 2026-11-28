@@ -1295,6 +1295,21 @@ describe("around each bot call (browser-steps.ts)", () => {
     expect(steps.recentFrame).toHaveBeenCalledWith("s");
   });
 
+  it("lets only the holder preview the page while they control it and drops a picture that races hand-back", async () => {
+    const value = runtime();
+    await value.take("s", "owner");
+    const capture = vi.fn(async () => ({ png: "PAGE" }));
+    await expect(value.previewFrame("s", capture, "other")).rejects.toThrow();
+    expect(capture).not.toHaveBeenCalled();
+    await expect(value.previewFrame("s", capture, "owner")).resolves.toEqual({ png: "PAGE" });
+    const frame = deferred<{ png: string }>();
+    const framing = value.previewFrame("s", () => frame.promise, "owner");
+    value.release("s", "owner");
+    frame.resolve({ png: "LATE" });
+    await expect(framing).rejects.toThrow();
+    expect(value.heldBy("s")).toBeNull();
+  });
+
   it("hands the hook the engine's own answer to an open, so a browser the open started is seen and sized", async () => {
     const { steps } = hook();
     const value = runtime({ steps });

@@ -2,14 +2,14 @@
 // session socket. It runs one command per session at a time, so a read waits behind the bot's own command and a timed-out
 // read stays queued after the HTTP request is gone. A command outside its launch-free list relaunches a dead Chrome, so
 // every pass starts with `stream_status` and reads only when Chrome is connected.
-import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync, rmSync } from "node:fs";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { browserDaemonFile, inRunningBrowser } from "./browser-engine.ts";
 import { processAlive } from "./browser-processes.ts";
-import { browserRuntimeEnv, type BrowserSpawnSpec } from "./browser-runtime.ts";
+import { browserRuntimeEnv, usesLightpanda, type BrowserSpawnSpec } from "./browser-runtime.ts";
 
 export interface RelayTarget { session: string; binaryPath: string; env: NodeJS.ProcessEnv }
 
@@ -179,25 +179,28 @@ const FRAME_JPEG_QUALITY = 80;
 const FRAME_TIMEOUT_MS = 12_000;
 
 /** Never starts a browser: with no daemon, or Chrome not connected, there is simply no frame. */
-export async function captureFrame(ports: RelayPorts, target: RelayTarget): Promise<{ png: string; format: "jpeg" }> {
+export async function captureFrame(ports: RelayPorts, target: RelayTarget, maxBytes?: number): Promise<{ png: string; format: "png" | "jpeg" }> {
+  const format = usesLightpanda(target.env) ? "png" : "jpeg";
   const probe = await ports.probe(target);
   if (!probe?.connected) throw new Error("the browser has no open page to picture");
-  const file = join(tmpdir(), `openmausbot-browser-${randomUUID()}.jpg`);
+  const directory = await mkdtemp(join(tmpdir(), "openmausbot-browser-"));
+  const file = join(directory, format === "png" ? "page.png" : "page.jpg");
   try {
-    closeSync(openSync(file, "wx", 0o600));
+    const quality = format === "jpeg" ? { quality: FRAME_JPEG_QUALITY } : {};
     let answer: RelayAnswer;
-    try { answer = await relay(probe.port, { action: "screenshot", path: file, format: "jpeg", quality: FRAME_JPEG_QUALITY }, { timeoutMs: FRAME_TIMEOUT_MS, maxBytes: 65_536 }); }
+    try { answer = await relay(probe.port, { action: "screenshot", path: file, format, ...quality }, { timeoutMs: FRAME_TIMEOUT_MS, maxBytes: 65_536 }); }
     catch (error) {
       if (error instanceof RelayTimeout) ports.trip(target.session);
       throw new Error("the browser did not return a picture in time");
     }
     if (answer.launched) ports.noteStarted(target.session);
     if (!answer.success) throw new Error("the browser could not be pictured");
-    const png = readFileSync(file).toString("base64");
+    if (maxBytes !== undefined && (await stat(file)).size > maxBytes) throw new Error("the browser picture was too large");
+    const png = (await readFile(file)).toString("base64");
     if (!png) throw new Error("the browser reported a picture it did not write");
-    return { png, format: "jpeg" };
+    return { png, format };
   } finally {
-    rmSync(file, { force: true });
+    await rm(directory, { recursive: true, force: true });
   }
 }
 
@@ -207,7 +210,7 @@ export function relayTarget(spec: Pick<BrowserSpawnSpec, "command" | "env">, ses
   return { session, binaryPath: spec.command, env: browserRuntimeEnv({ ...spec.env, AGENT_BROWSER_SESSION: session }) };
 }
 
-export const relayFrame = (spec: Pick<BrowserSpawnSpec, "command" | "env">, session: string) => captureFrame(relayPorts, relayTarget(spec, session));
+export const relayFrame = (spec: Pick<BrowserSpawnSpec, "command" | "env">, session: string, maxBytes?: number) => captureFrame(relayPorts, relayTarget(spec, session), maxBytes);
 /** Typing, a key and a click as real input, for filling a login; each throws when the browser did not take it. */
 export function relayInput(spec: Pick<BrowserSpawnSpec, "command" | "env">, session: string) {
   const target = relayTarget(spec, session);
