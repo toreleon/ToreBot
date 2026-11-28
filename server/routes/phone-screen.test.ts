@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -111,10 +111,11 @@ const neverOpens = () =>
     waitsForTheScreen.push(() => reject(new Error("The test ended.")));
   });
 
-async function serve({ flag = true, mode = "", devices = DEVICES, adbPath, serverFile }: { flag?: boolean; mode?: string; devices?: string; adbPath?: () => string | null; serverFile?: () => Promise<string> } = {}): Promise<Fixture> {
+async function serve({ flag = true, mode = "", devices = DEVICES, adbPath, serverFile, avd }: { flag?: boolean; mode?: string; devices?: string; adbPath?: () => string | null; serverFile?: () => Promise<string>; avd?: string } = {}): Promise<Fixture> {
   const home = mkdtempSync(join(tmpdir(), "omb-phone-screen-"));
   folders.push(home);
   const phone = fakePhone({ mode, devices, under: home });
+  if (avd) writeFileSync(join(phone.dir, "avd-properties"), `${avd}\n1\n`);
   vi.stubEnv("OMB_ADB_PATH", phone.adbPath);
   const sessions = new SessionRegistry({ file: join(home, "sessions.json") });
   const upgrades = createUpgrades();
@@ -140,6 +141,7 @@ async function serve({ flag = true, mode = "", devices = DEVICES, adbPath, serve
         return serverFile ? serverFile() : phone.serverFile;
       },
       ...(adbPath ? { adbPath } : {}),
+      ...(avd ? { emulator: (botId: string) => botId === "scout" ? { name: avd, serial: "emulator-5554", adbPath: phone.adbPath, port: 15037 } : null } : {}),
     }),
     paired(scopes = ["admin", "client"]) {
       const { code } = sessions.openPairing({ scopes });
@@ -209,6 +211,25 @@ const get = async (served: Fixture, path: string, headers: Record<string, string
   const response = await fetch(`http://${served.origin}${path}`, { method, headers });
   return { status: response.status, body: await response.json() as unknown };
 };
+
+it("streams only the assigned emulator and uses its verified ADB transport", async () => {
+  const served = await serve({ avd: "MausBot_Play" });
+  const path = "/api/bots/scout/android-emulator";
+  const { headers } = served.paired(["client"]);
+  expect(await get(served, path, headers)).toMatchObject({ status: 403 });
+  expect(await get(served, "/api/bots/other/android-emulator")).toMatchObject({ status: 404 });
+  expect(served.phone.calls()).toEqual([]);
+  expect(await get(served, path)).toEqual({ status: 200, body: { name: "MausBot_Play", ready: true } });
+  const watching = stream(served, { path: `${path}/stream` });
+  await watching.has(RECORDED.length);
+  expect(watching.messages).toEqual(RECORDED.map(tagged));
+  expect(served.phone.calls().find((args) => args.includes("app_process"))?.slice(0, 6))
+    .toEqual(["-H", "127.0.0.1", "-P", "15037", "-t", "7"]);
+
+  writeFileSync(join(served.phone.dir, "avd-properties"), "Different_AVD\n1\n");
+  expect(await get(served, path)).toEqual({ status: 200, body: { name: "MausBot_Play", ready: false } });
+  expect((await stream(served, { path: `${path}/stream` }).refused).status).toBe(404);
+});
 
 describe("the USB phone routes", () => {
   it("are absent while the flag is off, with no adb call and no download, and answer once it is on", async () => {

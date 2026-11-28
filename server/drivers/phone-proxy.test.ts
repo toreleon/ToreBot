@@ -36,7 +36,8 @@ emulator-5554 device product:sdk model:Emulator transport_id:6
   });
 
   it("resolves common human app names before using package-name heuristics", () => {
-    const packages = ["com.ubercab", "net.skyscanner.android.main", "com.example.other"];
+    const packages = ["com.android.vending", "com.ubercab", "net.skyscanner.android.main", "com.example.other"];
+    expect(findPackages("Google Play Store", packages)).toEqual(["com.android.vending"]);
     expect(findPackages("Uber", packages)).toEqual(["com.ubercab"]);
     expect(findPackages("Skyscanner", packages)).toEqual(["net.skyscanner.android.main"]);
   });
@@ -983,6 +984,37 @@ describe("phone MCP calls claim before each command sent to the phone", () => {
   });
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("limits emulator tools to the configured serial and AVD name", async () => {
+    const emulator = { name: "MausBot_Play", serial: "emulator-5584" };
+    const output = DEVICE_LIST + "emulator-5584 device model:Pixel_8 transport_id:12\nemulator-5554 device model:Other transport_id:13\n192.0.2.4:5555 device\n";
+    let avdName = emulator.name;
+    let booted = "1";
+    const adb = vi.fn(async (args: string[]) => Buffer.from(args[0] === "devices" ? output
+      : args.at(-1)?.startsWith("getprop ") ? `${avdName}\n${booted}\n` : ""));
+    const claim = async () => ({ ok: true as const });
+    const call = (name: string, args: Record<string, unknown> = {}) => callPhoneTool(name, args, claim, adb, emulator);
+
+    const status = await call("status");
+    const content = status.content[0];
+    expect(content?.type === "text" && JSON.parse(content.text)).toEqual({
+      available: true,
+      devices: [{ connection: "emulator", model: "Pixel 8", serial: emulator.serial, state: "device" }],
+      avd: emulator.name,
+    });
+    await expect(call("tap", { serial: "USB123", x: 20, y: 30 })).resolves.toMatchObject({ isError: true });
+    await expect(call("tap", { serial: "emulator-5554", x: 20, y: 30 })).resolves.toMatchObject({ isError: true });
+    await expect(call("tap", { x: 20, y: 30 })).resolves.toMatchObject({ content: [{ text: "Tapped 20,30" }] });
+
+    booted = "";
+    await expect(call("tap", { x: 40, y: 50 })).resolves.toMatchObject({ isError: true });
+    booted = "1";
+    avdName = "Other_AVD";
+    await expect(call("tap", { x: 40, y: 50 })).resolves.toMatchObject({ isError: true });
+    expect(adb.mock.calls.map(([args]) => args).filter((args) => args.includes("input"))).toEqual([
+      ["-t", "12", "shell", "input", "tap", "20", "30"],
+    ]);
   });
 
   it.each([

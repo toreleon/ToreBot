@@ -82,12 +82,12 @@ describe("watching the phone", () => {
     expect(socket.url.endsWith("/api/usb-phones/p1/stream")).toBe(true);
     expect(screen.getAttribute("aria-label")).toBe("Interactive Android screen for Pixel");
     expect(screen.tabIndex).toBe(0);
-    expect(screen.querySelector(".animate-spin")).not.toBeNull();
+    expect(screen.querySelector('[role="status"]')?.textContent).toContain("Waiting for the first frame");
     act(() => {
       socket.packet(1, PHONE_CONFIG);
       FakeVideoDecoder.current.frame(720, 1280);
     });
-    expect(screen.querySelector(".animate-spin")).toBeNull();
+    expect(screen.querySelector('[role="status"]')).toBeNull();
   });
 
   it("says the bots keep working and sends no pointer, key or text input", async () => {

@@ -34,6 +34,8 @@ import { fishKeyFromLiveKey, liveConfigSchema, liveConfigWithEnv, liveSettingEnv
 import { browserEngineConfigSchema, isValidCdpTarget, type BrowserEngineConfig } from "./browser/config.ts";
 import { roomContextSettings } from "./room-context-settings.ts"; import { usageCapsSchema, type UsageCapsConfig } from "./usage-caps-config.ts";
 import { localVmConfigSchema } from "./local-vm-settings.ts";
+import type { PhoneUseConfig } from "../shared/phone-use.ts";
+import { readPhoneUse } from "./phone-screen/phone-use-config.ts";
 export * from "./local-vm-settings.ts";
 export * from "./vps-config.ts";
 
@@ -404,6 +406,7 @@ const appConfigSchema = z.object({
 const storedAppConfigSchema = appConfigSchema.extend(helperStoredShape).extend({
   vpsServers: storedVpsServersSchema,
   browserProfiles: storedBrowserProfilesSchema.optional(),
+  phoneUse: z.json().transform(readPhoneUse).optional(),
   /** Loose like mcpServers: a bad provider key is dropped later, never the whole file. */
   opencodeGo: z.object({
     apiKey: optionalText,
@@ -433,6 +436,8 @@ export interface AppConfig extends HelperConfig {
     phone?: "ios" | "android";
   };
   mcpServers?: Record<string, unknown>;
+  /** Local Phone Use devices and the Android app assigned to each bot. */
+  phoneUse?: PhoneUseConfig | null;
   language?: string; computerName?: string;
   xai?: { key?: string; url?: string };
   mistral?: { key?: string };

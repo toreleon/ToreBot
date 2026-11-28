@@ -26,10 +26,11 @@ export type PhoneScreenHubDeps = {
 export type PhoneScreenHub = {
   /** Shows the phone's screen to `viewer`; scrcpy runs on the phone from its first viewer until its last one leaves.
    * Returns how the viewer leaves. */
-  watch(serial: string, viewer: PhoneViewer): () => void;
+  watch(serial: string, viewer: PhoneViewer, adb?: { adbPath: string; adbArgs: string[] }, retained?: boolean): () => void;
+  retain(serial: string, session: PhoneSession): () => void;
   videoSize(serial: string): { width: number; height: number } | undefined;
   /** Sends a watching viewer's input to the phone. The caller decides who may send it. */
-  input(serial: string, viewer: PhoneViewer, input: PhoneInput): void;
+  input(serial: string, viewer: PhoneViewer, input: PhoneInput, text?: (session: PhoneSession, text: string) => Promise<void>): void | Promise<void>;
   /** Lifts every finger a viewer has down on a phone. */
   liftAll(): void;
   /** Closes every viewer and settles once scrcpy has stopped on every phone. Nothing can be watched afterwards. */
@@ -68,6 +69,7 @@ type Phone = {
   groupBytes: number;
   size: { width: number; height: number } | undefined;
   session: PhoneSession | undefined;
+  retained: boolean;
   ended: boolean;
 };
 
@@ -107,7 +109,7 @@ export function createPhoneScreenHub(deps: PhoneScreenHubDeps): PhoneScreenHub {
     if (!watching) return;
     lift(phone, watching);
     phone.viewers.delete(viewer);
-    if (phone.viewers.size === 0) end(serial, phone);
+    if (!phone.retained && phone.viewers.size === 0) end(serial, phone);
   };
 
   const remember = (phone: Phone, frame: Frame) => {
@@ -146,37 +148,51 @@ export function createPhoneScreenHub(deps: PhoneScreenHubDeps): PhoneScreenHub {
     }
   };
 
-  const run = async (serial: string, phone: Phone, previous: Promise<void> | undefined) => {
+  const run = async (serial: string, phone: Phone, previous: Promise<void> | undefined, adb?: { adbPath: string; adbArgs: string[] }) => {
     await previous;
     if (phone.ended) return;
     let session: PhoneSession;
     try {
-      const adbPath = deps.adbPath();
+      const adbPath = adb?.adbPath ?? deps.adbPath();
       if (!adbPath) throw new Error(ADB_MISSING);
       const serverFile = await deps.serverFile();
       if (phone.ended) return;
-      session = await openPhoneSession({ adbPath, serverFile }, serial);
+      session = await openPhoneSession({ adbPath, adbArgs: adb?.adbArgs, serverFile }, serial);
     } catch (error) {
       end(serial, phone, STREAM_CLOSE.failed, error instanceof Error ? error.message : String(error));
       return;
     }
     phone.session = session;
     if (phone.ended) void session.close();
-    else session.onPacket((packet) => receive(serial, phone, packet));
-    end(serial, phone, ...SESSION_END[await session.closed]);
+    await stream(serial, phone, session);
   };
 
+  async function stream(serial: string, phone: Phone, session: PhoneSession) {
+    const unsubscribe = phone.ended ? undefined : session.onPacket((packet) => receive(serial, phone, packet));
+    const reason = await session.closed;
+    unsubscribe?.();
+    end(serial, phone, ...SESSION_END[reason]);
+  }
+
+  function rememberRun(serial: string, ready: Promise<void>) {
+    const running = ready.finally(() => { if (runs.get(serial) === running) runs.delete(serial); });
+    runs.set(serial, running);
+  }
+
+  function newPhone(serial: string, session?: PhoneSession): Phone {
+    const phone: Phone = { viewers: new Map(), config: undefined, group: [], groupBytes: 0, size: undefined, session, retained: Boolean(session), ended: false };
+    phones.set(serial, phone);
+    return phone;
+  }
+
   return {
-    watch(serial, viewer) {
+    watch(serial, viewer, adb, retained) {
       if (stopped) return refuse(viewer, STREAM_CLOSE.reconnect, STOPPING);
       let phone = phones.get(serial);
       if (!phone) {
-        const started: Phone = { viewers: new Map(), config: undefined, group: [], groupBytes: 0, size: undefined, session: undefined, ended: false };
-        phones.set(serial, phone = started);
-        const running = run(serial, started, runs.get(serial)).finally(() => {
-          if (runs.get(serial) === running) runs.delete(serial);
-        });
-        runs.set(serial, running);
+        if (retained) return refuse(viewer, STREAM_CLOSE.gone, "The Android display closed.");
+        phone = newPhone(serial);
+        rememberRun(serial, run(serial, phone, runs.get(serial), adb));
       }
       if (phone.viewers.size >= VIEWERS_PER_PHONE) {
         return refuse(viewer, STREAM_CLOSE.busy, "Too many views of this phone are open. Close another one first.");
@@ -187,13 +203,22 @@ export function createPhoneScreenHub(deps: PhoneScreenHubDeps): PhoneScreenHub {
       const watched = phone;
       return () => leave(serial, watched, viewer);
     },
+    retain(serial, session) {
+      if (stopped || phones.has(serial)) throw new Error("The Phone display is already attached or closed.");
+      const phone = newPhone(serial, session);
+      rememberRun(serial, stream(serial, phone, session));
+      return () => end(serial, phone, STREAM_CLOSE.reconnect, "The Android display closed.");
+    },
     videoSize: (serial) => phones.get(serial)?.size,
-    input(serial, viewer, input) {
+    input(serial, viewer, input, text) {
       const phone = phones.get(serial);
       const watching = phone?.viewers.get(viewer);
       if (!phone?.session || !phone.size || !watching) return;
       if (input.type === "key") phone.session.send(control.key(KEYCODES[input.key]));
-      else if (input.type === "text") phone.session.send(textMessage(input.text));
+      else if (input.type === "text") {
+        if (text) return text(phone.session, input.text);
+        else phone.session.send(textMessage(input.text));
+      }
       else if (input.action === "down") {
         watching.pressed = { x: input.x, y: input.y };
         phone.session.send(control.touch("down", input.x, input.y, input.w, input.h));

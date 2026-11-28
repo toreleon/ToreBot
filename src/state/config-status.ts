@@ -2,6 +2,7 @@
 import type { EffortLevel, LiveSettings } from "../../shared/wire";
 import type { ImageComplexity, ImageProvider } from "../../shared/image-generation";
 import type { ToolGroup } from "../../shared/tool-groups";
+import type { AndroidEmulatorSetup } from "../../shared/android-emulator";
 import type { OnboardingStatus } from "@/lib/onboarding";
 import type { ModelSelection } from "./store";
 
@@ -14,6 +15,8 @@ export interface ImageSlotStatus { provider: ImageProvider; model: string; confi
 
 /** GET /api/config — configured flags only; secrets are never echoed. */
 export interface ConfigStatus {
+  androidEmulator?: AndroidEmulatorSetup;
+  phoneUse?: Record<string, AndroidEmulatorSetup>;
   /** The workspace's banner picture (GET /api/workspace/banner), by a version that changes with it; null without one. */
   workspaceBanner?: import("@/lib/place-banner").BannerSummary | null;
   xai?: SavedKey;

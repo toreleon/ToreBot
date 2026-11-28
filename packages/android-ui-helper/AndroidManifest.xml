@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.openmausbot.uireader" android:versionCode="2" android:versionName="2.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="OpenMausBot UI Reader" android:allowBackup="false" android:testOnly="true" />
+    <instrumentation android:name=".ProfileReader" android:targetPackage="org.openmausbot.uireader" />
+</manifest>

@@ -1,26 +1,31 @@
 import { randomInt } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { connect, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { execCli, killCliTree, spawnCli } from "../procs.ts";
+import { scrcpyClipboard } from "./scrcpy-clipboard.ts";
 import { deviceDir, deviceSocket, serverArgs, VideoReader, type VideoPacket } from "./scrcpy-wire.ts";
 
 export type PhoneSessionDeps = {
   adbPath: string;
+  adbArgs?: string[];
   /** A verified scrcpy server file, as `ensureScrcpyServer` returns it. */
   serverFile: string;
   /** How long the phone gets to send its first byte. Default 10 seconds. */
   startTimeoutMs?: number;
+  virtual?: { launch(displayId: number): Promise<void>; signal: AbortSignal };
 };
 
 export type PhoneSessionEnd = "device-gone" | "server-exit" | "protocol" | "closed";
 
 export type PhoneSession = {
+  displayId: number;
   /** Video waits until the first listener is added, so that listener sees the stream from its first packet. */
   onPacket(listener: (packet: VideoPacket) => void): () => void;
   /** Writes a scrcpy control message to the phone. Does nothing once the session has started to end. */
   send(message: Buffer): void;
+  setClipboard(text: string, signal?: AbortSignal): Promise<void>;
   /** Settles once the cleanup has run: the adb child stopped, then the forward and the session's files removed if adb still reaches the phone. */
   closed: Promise<PhoneSessionEnd>;
   close(): Promise<void>;
@@ -84,13 +89,17 @@ async function connectVideo(port: number, starting: AbortSignal): Promise<Socket
 
 /** One run of scrcpy-server on one phone. The serial reaches adb only as an argument. */
 export async function openPhoneSession(deps: PhoneSessionDeps, serial: string): Promise<PhoneSession> {
-  const adb = (...args: string[]) => runAdb(deps.adbPath, ["-s", serial, ...args]);
+  const adbArgs = deps.adbArgs ?? ["-s", serial];
+  const adb = (...args: string[]) => runAdb(deps.adbPath, [...adbArgs, ...args]);
   const scid = randomInt(2 ** 31);
   // Android 9 compiles the jar into oat/<abi>/ beside it, so each session has a directory of its own to remove whole.
   // `adb push` creates it.
   const dir = deviceDir(scid);
   const jar = `${dir}/scrcpy-server.jar`;
   const starting = new AbortController();
+  const signal = AbortSignal.any([starting.signal, ...(deps.virtual ? [deps.virtual.signal] : [])]);
+  const display = new EventEmitter();
+  let displayId = deps.virtual ? undefined : 0;
   const reader = new VideoReader();
   const listeners = new Set<(packet: VideoPacket) => void>();
   let forwardedPort: number | undefined;
@@ -138,37 +147,51 @@ export async function openPhoneSession(deps: PhoneSessionDeps, serial: string): 
     forwardedPort = forwardedPortFrom(await adb("forward", "tcp:0", deviceSocket(scid)));
     server = spawnCli(
       deps.adbPath,
-      ["-s", serial, "shell", `CLASSPATH=${jar}`, "app_process", "/", "com.genymobile.scrcpy.Server", ...serverArgs(scid)],
+      [...adbArgs, "shell", `CLASSPATH=${jar}`, "app_process", "/", "com.genymobile.scrcpy.Server", ...serverArgs(scid, Boolean(deps.virtual))],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     server.once("error", serverStopped);
     server.once("exit", () => serverStopped(new Error("scrcpy stopped on the phone before the screen was open.")));
-    server.stdout.resume();
+    let serverStdout = "";
+    server.stdout.on("data", (chunk: Buffer) => {
+      if (displayId !== undefined) return;
+      serverStdout = (serverStdout + chunk.toString("utf8")).slice(-SERVER_STDERR_KEPT);
+      const id = Number(/New display: [^\r\n]+\(id=(\d+)\)/.exec(serverStdout)?.[1]);
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      displayId = id;
+      display.emit("ready");
+    });
     server.stderr.on("data", (chunk: Buffer) => {
       serverStderr = (serverStderr + chunk.toString("utf8")).slice(-SERVER_STDERR_KEPT);
     });
     const limitMs = deps.startTimeoutMs ?? START_TIMEOUT_MS;
     const limit = setTimeout(() => starting.abort(new Error(`The phone sent no video within ${limitMs / 1000} seconds.`)), limitMs);
     try {
-      socket = await connectVideo(forwardedPort, starting.signal);
+      socket = await connectVideo(forwardedPort, signal);
+      socket.on("data", deliver);
+      socket.once("close", () => void end("server-exit"));
+      // scrcpy 5.0.1 accepts the control connection after the video socket's dummy byte.
+      controlSocket = connect({ host: "127.0.0.1", port: forwardedPort });
+      controlSocket.on("error", () => {});
+      await once(controlSocket, "connect", { signal }).catch(() => {
+        throw new Error("The control connection to the phone could not be opened.");
+      });
+      controlSocket.once("close", () => void end("server-exit"));
+      controlSocket.resume();
+      if (displayId === undefined) await once(display, "ready", { signal });
+      deps.virtual?.signal.throwIfAborted();
     } finally {
       clearTimeout(limit);
     }
-    socket.on("data", deliver);
-    socket.once("close", () => void end("server-exit"));
-    // scrcpy 5.0.1 accepts its control connection next, on the same port, without a byte to say so. Nothing it sends
-    // there later is used.
-    controlSocket = connect({ host: "127.0.0.1", port: forwardedPort });
-    controlSocket.on("error", () => {});
-    await once(controlSocket, "connect", { signal: starting.signal }).catch(() => {
-      throw new Error("The control connection to the phone could not be opened.");
-    });
-    controlSocket.once("close", () => void end("server-exit"));
-    controlSocket.resume();
+    if (displayId === undefined) throw new Error("Android did not create the requested display.");
     await adb("forward", "--remove", `tcp:${forwardedPort}`);
     forwardedPort = undefined;
+    if (deps.virtual) {
+      await deps.virtual.launch(displayId);
+      signal.throwIfAborted();
+    }
   } catch (error) {
-    const cause: unknown = starting.signal.aborted ? starting.signal.reason : error;
+    const cause: unknown = signal.aborted ? signal.reason : error;
     await end("closed");
     throw new Error(`Could not open the phone's screen. ${cause instanceof Error ? cause.message : String(cause)}`);
   }
@@ -176,6 +199,7 @@ export async function openPhoneSession(deps: PhoneSessionDeps, serial: string): 
   const video = socket;
   const control = controlSocket;
   return {
+    displayId,
     onPacket(listener) {
       listeners.add(listener);
       if (video.isPaused()) video.resume();
@@ -186,6 +210,7 @@ export async function openPhoneSession(deps: PhoneSessionDeps, serial: string): 
     send(message) {
       if (!ending) control.write(message);
     },
+    setClipboard: scrcpyClipboard(control),
     closed,
     close: () => end("closed"),
   };

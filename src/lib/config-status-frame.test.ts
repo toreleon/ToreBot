@@ -6,6 +6,13 @@ const baseFrame: ConfigStatusFrame = {
   rooms: { turnTimeoutMinutes: 10 }, localVm: { mode: "shared", maxInstances: 1 },
 };
 
+it("keeps assigned Phone tabs through config broadcasts and removes revoked assignments", () => {
+  const phoneUse = { scout: { name: "MausBot_Play", botId: "scout", app: "Instagram" } };
+  const assigned = configStatusFromFrame({ ...baseFrame, phoneUse });
+  expect(assigned.phoneUse).toEqual(phoneUse);
+  expect(configStatusFromFrame(baseFrame, assigned).phoneUse).toBeUndefined();
+});
+
 it("keeps person-paused bots and departments through a config broadcast", () => {
   const frame = { ...baseFrame, pausedByPerson: { bots: ["ada"], departments: ["Sales"] }, heldBots: ["ada", "bo"] };
   expect(configStatusFromFrame(frame)).toMatchObject({ pausedByPerson: frame.pausedByPerson, heldBots: frame.heldBots });

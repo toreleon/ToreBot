@@ -1,12 +1,14 @@
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 
+import { ANDROID_EMULATOR_ROUTE, type AndroidEmulatorScreen } from "../../shared/android-emulator.ts";
 import { STREAM_CLOSE } from "../browser/viewers/stream-v2.ts";
 import { parseDevices, resolveAdbPath } from "../drivers/phone-proxy.ts";
+import { emulatorAdbArgs, emulatorKey, emulatorTransport, type AndroidEmulator } from "../phone-screen/emulator.ts";
 import type { PhoneHold } from "../phone-screen/hold.ts";
 import { ADB_MISSING, createPhoneScreenHub, type PhoneInput } from "../phone-screen/hub.ts";
 import { ensureScrcpyServer } from "../phone-screen/scrcpy-server-file.ts";
 import { KEYCODES } from "../phone-screen/scrcpy-wire.ts";
-import { runAdb } from "../phone-screen/session.ts";
+import { runAdb, type PhoneSession } from "../phone-screen/session.ts";
 import { isSameOrigin, type RequestAuth } from "../request-auth.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 import type { Upgrades } from "./upgrades.ts";
@@ -15,6 +17,7 @@ const LIST = "/api/usb-phones";
 const STREAM = /^\/api\/usb-phones\/([\w.-]{1,64})\/stream$/;
 const MAX_MESSAGE_BYTES = 4 * 1024;
 const MAX_TEXT_LENGTH = 300;
+const MAX_PENDING_INPUT = 128;
 // scrcpy's touch message carries the video's width and height as 16-bit numbers.
 const MAX_VIDEO_SIDE = 65_535;
 const RECHECK_MS = 5_000;
@@ -38,6 +41,12 @@ export interface PhoneScreenRouteDeps {
   serverFile?: () => Promise<string>;
   /** The adb executable; `resolveAdbPath()` when unset. */
   adbPath?: () => string | null;
+  emulator?: (botId: string) => AndroidEmulator | null;
+  canViewEmulator?: (botId: string) => boolean;
+  /** The web viewer can join an existing display while a bot holds it open. */
+  display?: (botId: string) => string | undefined;
+  text?: (botId: string, session: PhoneSession, text: string, allowed: () => boolean) => Promise<void>;
+  registerUpgrade?: false;
 }
 
 type UsbPhones =
@@ -90,33 +99,70 @@ export function createPhoneScreenRoutes(deps: PhoneScreenRouteDeps): {
   /** For the hold's `onChange`: tells every open stream, after lifting every finger when the hold has ended. */
   holdChanged(held: boolean): void;
   closeForOwner(sessionId: string): void;
+  closeViews(): void;
+  retain(screen: string, session: PhoneSession): () => void;
   closeAll(): Promise<void>;
 } {
   const adbPath = deps.adbPath ?? (() => resolveAdbPath());
   const hub = createPhoneScreenHub({ adbPath, serverFile: deps.serverFile ?? (() => ensureScrcpyServer(deps.dataDir)) });
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_MESSAGE_BYTES });
   const streams = new Map<WebSocket, { auth: RequestAuth; close(code: number, reason: string): void }>();
-  deps.upgrades.route((path) => deps.enabled() && STREAM.test(path));
+  let holdVersion = 0;
+  let inputTail = Promise.resolve();
+  let pendingInput = 0;
+  const match = (path: string) => {
+    if (!deps.emulator) {
+      const serial = STREAM.exec(path)?.[1];
+      return path === LIST || serial ? { stream: Boolean(serial), serial, botId: undefined } : null;
+    }
+    const found = ANDROID_EMULATOR_ROUTE.exec(path);
+    return found && (!found[2] || found[2] === "/stream") ? { stream: found[2] === "/stream", serial: undefined, botId: found[1] } : null;
+  };
+  if (deps.registerUpgrade !== false) deps.upgrades.route((path) => deps.enabled() && match(path)?.stream === true);
 
   const route: RouteHandler = async ({ req, res, path, method, auth, json }) => {
-    const serial = STREAM.exec(path)?.[1];
-    if ((path !== LIST && !serial) || !deps.enabled()) return PASS;
+    const target = match(path);
+    if (!target || !deps.enabled()) return PASS;
     res.setHeader("cache-control", "no-store");
     if (method !== "GET") return json(res, 405, { error: "method not allowed" });
-    if (!serial) return json(res, 200, await usbPhones(adbPath()));
-    const pending = deps.upgrades.pending(req);
-    if (!pending) return json(res, 426, { error: "WebSocket upgrade required" });
-    if (!isSameOrigin(req)) return json(res, 403, { error: "forbidden: cross-origin request" });
-    const phones = await usbPhones(adbPath());
-    if (!deps.enabled()) {
+    const pending = target.stream ? deps.upgrades.pending(req) : null;
+    if (target.stream && !pending) return json(res, 426, { error: "WebSocket upgrade required" });
+    if (pending && !isSameOrigin(req)) return json(res, 403, { error: "forbidden: cross-origin request" });
+
+    const emulator = target.botId ? deps.emulator?.(target.botId) : null;
+    if (deps.emulator && !emulator) return json(res, 404, { error: NO_LONGER_AVAILABLE });
+    const key = emulatorKey(emulator ?? null);
+    const display = target.botId && deps.display?.(target.botId);
+    const stillConfigured = () => deps.enabled() &&
+      (!target.botId || (emulatorKey(deps.emulator?.(target.botId) ?? null) === key &&
+        deps.display?.(target.botId) === (display || undefined) && deps.canViewEmulator?.(target.botId) !== false));
+    let adb: { adbPath: string; adbArgs: string[] } | undefined;
+    let screen = target.serial ?? "";
+    let failure: string | undefined;
+    if (display && pending) screen = display;
+    else if (emulator) {
+      const args = emulatorAdbArgs(emulator);
+      const guest = await emulatorTransport((command) => runAdb(emulator.adbPath, [...args, ...command]), emulator).catch(() => null);
+      if (!stillConfigured()) return json(res, 404, { error: NO_LONGER_AVAILABLE });
+      if (!pending) return json(res, 200, { name: emulator.name, ready: guest !== null } satisfies AndroidEmulatorScreen);
+      if (!guest) return json(res, 404, { error: "The Android emulator is offline." });
+      screen = `${key}:${guest.id}`;
+      adb = { adbPath: emulator.adbPath, adbArgs: [...args, "-t", guest.id] };
+    } else {
+      const phones = await usbPhones(adbPath());
+      if (!pending) return json(res, 200, phones);
+      const phone = phones.devices.find((device) => device.serial === target.serial);
+      if (phones.available && !phone) return json(res, 404, { error: "That USB phone is not connected." });
+      if (phone?.state === "unauthorized") return json(res, 409, { error: "Unlock the phone and accept Allow USB debugging" });
+      if (phone && phone.state !== "device") return json(res, 409, { error: `The Android device is ${phone.state}` });
+      if (!phones.available) failure = phones.message;
+    }
+    if (!pending) return PASS;
+    if (!stillConfigured()) {
       res.writeHead(404).end();
       return;
     }
     if (!deps.live(auth)) return json(res, 401, { error: "Viewer access expired" });
-    const phone = phones.devices.find((device) => device.serial === serial);
-    if (phones.available && !phone) return json(res, 404, { error: "That USB phone is not connected." });
-    if (phone?.state === "unauthorized") return json(res, 409, { error: "Unlock the phone and accept Allow USB debugging" });
-    if (phone && phone.state !== "device") return json(res, 409, { error: `The Android device is ${phone.state}` });
     if (pending.socket.destroyed) return;
     pending.release();
     sockets.handleUpgrade(req, pending.socket, pending.head, (ws) => {
@@ -126,7 +172,7 @@ export function createPhoneScreenRoutes(deps: PhoneScreenRouteDeps): {
         try { ws.close(code, closeReason(reason)); } catch { ws.terminate(); }
       };
       ws.on("error", () => leave());
-      if (!phones.available) return close(STREAM_CLOSE.failed, phones.message);
+      if (failure) return close(STREAM_CLOSE.failed, failure);
       streams.set(ws, { auth, close });
       deps.hold.watched(true);
       ws.send(controlMessage(deps.hold.held));
@@ -135,10 +181,11 @@ export function createPhoneScreenRoutes(deps: PhoneScreenRouteDeps): {
         close,
         buffered: () => ws.bufferedAmount,
       };
-      leave = hub.watch(serial, viewer);
+      leave = hub.watch(screen, viewer, adb, Boolean(display));
       const stillAllowed = () => {
-        if (deps.enabled() && deps.live(auth)) return true;
-        if (!deps.enabled()) deps.hold.release();
+        const current = stillConfigured();
+        if (current && deps.live(auth)) return true;
+        if (!current && !deps.canViewEmulator) deps.hold.release();
         close(STREAM_CLOSE.gone, NO_LONGER_AVAILABLE);
         return false;
       };
@@ -151,8 +198,19 @@ export function createPhoneScreenRoutes(deps: PhoneScreenRouteDeps): {
         if (message.type === "handBack") return deps.hold.release();
         const input = phoneInput(message);
         if (!input || !deps.hold.held) return;
+        if (display && input.type === "key" && ["home", "recent", "wakeup"].includes(input.key)) return;
         deps.hold.used();
-        hub.input(serial, viewer, input);
+        const writeText = deps.text;
+        if (!target.botId || !writeText) { hub.input(screen, viewer, input); return; }
+        if (pendingInput >= MAX_PENDING_INPUT) return close(STREAM_CLOSE.busy, "Phone input is busy.");
+        const version = holdVersion;
+        const allowed = () => version === holdVersion && deps.hold.held && ws.readyState === WebSocket.OPEN && stillAllowed();
+        pendingInput++;
+        inputTail = inputTail.then(async () => {
+          if (allowed()) await hub.input(screen, viewer, input, (session, text) => writeText(target.botId!, session, text, allowed));
+        }).catch(() => {
+          if (allowed()) ws.send(JSON.stringify({ type: "input-error" }));
+        }).finally(() => { pendingInput--; });
       });
       let answered = true;
       const ping = setInterval(() => {
@@ -176,6 +234,7 @@ export function createPhoneScreenRoutes(deps: PhoneScreenRouteDeps): {
   return {
     route,
     holdChanged(held) {
+      holdVersion++;
       if (!held) hub.liftAll();
       for (const ws of streams.keys()) if (ws.readyState === WebSocket.OPEN) ws.send(controlMessage(held));
     },
@@ -184,6 +243,10 @@ export function createPhoneScreenRoutes(deps: PhoneScreenRouteDeps): {
         if (auth.kind === "session" && auth.session.id === sessionId) close(STREAM_CLOSE.gone, NO_LONGER_AVAILABLE);
       }
     },
+    closeViews() {
+      for (const { close } of streams.values()) close(STREAM_CLOSE.gone, NO_LONGER_AVAILABLE);
+    },
+    retain: hub.retain,
     closeAll: () => hub.closeAll(),
   };
 }

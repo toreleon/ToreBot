@@ -1,21 +1,21 @@
 ---
 name: phone-harness
-description: "Control, inspect, test, or automate a physical Android phone connected to OpenMausBot over authorized USB debugging. Use for explicit Android, USB phone, ADB, mobile-app, tapping, typing, swiping, scrolling, screenshot, or phone-screen requests."
+description: "Control, inspect, or test a configured Android app in OpenMausBot or an Android phone connected by USB. Use for Android, mobile app, tapping, typing, swiping, scrolling, screenshot, or Phone requests."
 ---
 
 # Phone Harness
 
-Use the `phone` tools for every requested Android action. Never replace them
-with Bash, raw `adb`, `subprocess`, an emulator, network ADB, or Tailscale.
+Use the `phone` tools for work on a USB-connected Android phone. Keep its
+actions in those tools. For a configured Android emulator, use the
+`android-emulator` tools assigned to it.
 
 1. Call `status` before the first action. If the device is missing or
-   unauthorized, stop and relay the physical setup instruction. Press `wakeup`
-   before the first action; it leaves a screen that is already on as it is. If
-   the phone asks for a PIN, pattern, or password, stop and ask the user to
-   unlock it.
-2. Call `open_app` with the human app name. Do not scan the launcher first.
-   Use `list_apps` only when the name is ambiguous or not found, then pass the
-   package name.
+   unauthorized, relay its setup instruction. Use `wakeup` on a connected USB
+   phone before the first action. If the phone asks for a PIN, pattern, or
+   password, ask the user to unlock it.
+2. Call `open_app` with the assigned app's name or package on an emulator.
+   On a USB phone, give the app name and use `list_apps` if the name is
+   ambiguous or the app is missing.
 3. Call `read_screen` before choosing a target. After that, to act and see the
    result, put the action and `read_screen` in one `batch`. Prefer `tap_text`;
    use `screenshot` and pixel `tap` only when accessibility text cannot

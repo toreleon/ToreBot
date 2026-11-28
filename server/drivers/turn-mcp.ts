@@ -2,6 +2,7 @@
 // family and Muse Code so the owner's tool selection applies alike.
 import type { SendTurnInput } from "../contracts.ts";
 import { canUseMcpServer } from "../../shared/tool-scope.ts";
+import { ANDROID_EMULATOR_MCP } from "../../shared/android-emulator.ts";
 import { harnessMcpTokenEnv } from "../harness-mcp-token.ts";
 import { appMountFor, gateServer, mcpStdioServer, type AppMount } from "../mcp-gate-config.ts";
 import { AGENTS_ENV_HEADER, OWN_MCP_HTTP_PATH } from "../routes/own-mcp-http-path.ts";
@@ -16,6 +17,11 @@ export interface TurnStdioMcpServer {
   command: string;
   args: string[];
   env: Record<string, string>;
+}
+
+export function turnCustomMcpServers(turn: Pick<SendTurnInput, "integrations">) {
+  const { custom, androidEmulator } = turn.integrations ?? {};
+  return androidEmulator ? { ...custom, [ANDROID_EMULATOR_MCP]: androidEmulator } : custom;
 }
 
 /** URL servers always go through OpenMausBot's remote proxy: agents' own MCP clients add capability
@@ -38,7 +44,7 @@ export function turnStdioMcpServers(turn: SendTurnInput, options: { schemaProfil
   // Cua connections expose Cua Driver's own MCP server; a cloud turn runs on its boat, so none is mounted.
   add("computer", turn.integrations?.localComputer);
   // User servers after the built-ins: a residual name collision keeps the built-in.
-  for (const [name, server] of Object.entries(turn.integrations?.custom ?? {})) {
+  for (const [name, server] of Object.entries(turnCustomMcpServers(turn) ?? {})) {
     if (servers.some((existing) => existing.name === name)) continue;
     const apps = appMountFor(name, turn);
     if (apps && !("url" in server)) observedCommands.set(name, apps);

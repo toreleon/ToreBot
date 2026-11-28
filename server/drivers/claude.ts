@@ -1,5 +1,3 @@
-// Claude Code over stream-json both ways: prompt on stdin, one retained CLI process per thread,
-// each turn settled by the CLI's own `result` frame.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
@@ -24,6 +22,7 @@ import { claudeCostSnapshot, readCostHistory, recordCostState, restoredCostBase,
 export { claudeCostSnapshot, restoredCostBase, turnCostFromRunningTotal, type ClaudeCostSnapshot } from "./claude-cost-history.ts";
 import { classifyResumeFailure, mayReplay, rebuiltSessionNotice, recoveryPromptFor } from "../resume-recovery.ts";
 import { ClaudeLoginController } from "./claude-login-auth.ts";
+import { turnCustomMcpServers } from "./turn-mcp.ts";
 
 import type {
   DriverCreateInput,
@@ -1067,7 +1066,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       // spec-defined initialize fields (2025-11-25), so strict servers accept it, and it keeps its MCP
       // tool search for big catalogs.
       const botOwned = new Set<string>();
-      for (const [name, server] of Object.entries(turn.integrations?.custom ?? {})) {
+      for (const [name, server] of Object.entries(turnCustomMcpServers(turn) ?? {})) {
         if (Object.hasOwn(mcpServers, name)) continue;
         mcpServers[name] = { ...server };
         botOwned.add(name);

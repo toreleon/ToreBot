@@ -25,13 +25,13 @@ import { placeManagedBy, worksOnChoices, WorksOnGrid, worksOnHintKey, worksOnSel
 import { useDesktopCapabilities } from "./DesktopCapabilities";
 import { RoutinesSection } from "./bot-settings/RoutinesSection";
 import { routineRunLabel, routineRunTone } from "@/lib/routine-display";
-import { AndroidDevicePanel, useAndroidUsbDevices } from "./AndroidDevicePanel";
+import { AndroidPanel, useAndroidPanel } from "./AndroidEmulatorPanel";
 import { BrowserPanel, type BrowserSignIn } from "./BrowserPanel";
 import { usePanelPage, type PanelPage } from "@/lib/page-open";
 const DataPanel = lazy(() => import("./data/DataPanel").then((module) => ({ default: module.DataPanel })));
 const loadLiveDesktop = () => import("./LiveDesktop").then((module) => ({ default: module.LiveDesktop }));
 const LiveDesktop = lazy(loadLiveDesktop);
-import { browserAvailable, browserUnavailableReason, builtInBrowserEnabled, usbPhoneTakeoverEnabled } from "@/lib/feature-flags";
+import { browserAvailable, browserUnavailableReason, builtInBrowserEnabled } from "@/lib/feature-flags";
 import { parseComputerHelp, transitionComputerControlLease, type ComputerControlAction } from "@/lib/computer-control";
 import { openProviderDesktop, useComputerTakeover } from "./computer-takeover";
 import { SignInBanner } from "./SignInRequestCard";
@@ -252,8 +252,7 @@ export function ComputerPanel({
   const [storedPanelView, setPanelView] = useState<ComputerPanelView>(() => readComputerPanelView(bot.id));
   const requestedDataResult = state.dataResultFocus?.botId === bot.id ? state.dataResultFocus : undefined;
   const [dataRequest, setDataRequest] = useState<{ id: string; requestId: number }>();
-  const androidStatus = useAndroidUsbDevices(usbPhoneTakeoverEnabled(state.config));
-  const androidConnected = androidStatus.devices.length > 0;
+  const android = useAndroidPanel(state.config, bot), androidConnected = android.connected;
   const panelTabs = computerPanelTabs({ advanced, androidConnected });
   const panelView = resolveComputerPanelView(storedPanelView, { advanced, androidConnected });
   const panelRef = useComputerPanelEntry(profileBot.id, panelView);
@@ -356,7 +355,7 @@ export function ComputerPanel({
     };
   }, [bot.id]);
 
-  useAndroidTabFallback(bot.id, androidStatus, setPanelView);
+  useAndroidTabFallback(bot.id, android.usb, setPanelView, Boolean(android.name));
   useEffect(() => {
     vmReadinessAttempts.current = 0;
   }, [bot.id, bot.computer]);
@@ -1296,8 +1295,8 @@ export function ComputerPanel({
           <ComputerFilesPane bot={bot} />
         </div>
       ) : panelView === "android" && androidConnected ? (
-        <div {...tabPanelProps("android")} className={cn("flex-1 overflow-y-auto px-4 pt-2", TAB_PANEL_FOCUS)}>
-          <AndroidDevicePanel status={androidStatus} serverPhones={usbPhoneTakeoverEnabled(state.config)} />
+        <div {...tabPanelProps("android")} className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-2", TAB_PANEL_FOCUS)}>
+          <AndroidPanel key={`${connectionKey}:${android.name ?? ""}`} botId={bot.id} {...android} />
         </div>
       ) : (
       <div {...tabPanelProps("computer")} className={cn("flex-1 overflow-y-auto px-5 pb-5", TAB_PANEL_FOCUS)}>

@@ -75,8 +75,10 @@ const makeBot = (patch: Partial<Bot> = {}): Bot => ({
 
 let root: Root | null = null;
 let features: NonNullable<AppState["config"]>["features"];
+let emulator: NonNullable<AppState["config"]>["androidEmulator"];
+let phoneUse: NonNullable<AppState["config"]>["phoneUse"];
 const value = (): Parameters<typeof BotEditorStore>[0]["value"] => ({
-  state: { ...initialState, instances: [engine("claude"), engine("codex")], config: { box: { configured: true }, features } as AppState["config"] } as AppState,
+  state: { ...initialState, instances: [engine("claude"), engine("codex")], config: { box: { configured: true }, features, androidEmulator: emulator, phoneUse } as AppState["config"] } as AppState,
   dispatch: vi.fn(),
   flushBotPatches: async () => null,
   refreshInstances: async () => {},
@@ -131,10 +133,61 @@ afterEach(() => {
   vi.unstubAllGlobals();
   panelViewStore.current = "computer";
   features = undefined;
+  emulator = undefined;
+  phoneUse = undefined;
   androidPanel.props = undefined;
 });
 
 describe("Computer panel Android tab", () => {
+  it("opens the bound app from the Phone tab", async () => {
+    phoneUse = { scout: { name: "MausBot_Play", botId: "scout", app: "Instagram" } };
+    panelViewStore.current = "android";
+    const fetch = vi.fn(async (_url: string, options?: RequestInit) => Response.json({
+      name: "MausBot_Play", ready: true,
+      app: { label: "Instagram", mode: "interactive", state: options?.method === "POST" ? "busy" : "closed" },
+    }));
+    vi.stubGlobal("fetch", fetch);
+    await open(makeBot());
+    expect(selectedTab()).toBe("Phone");
+    const button = [...document.querySelectorAll("button")].find((item) => item.textContent === "Open Instagram");
+    expect(button).toBeDefined();
+    await act(async () => { button?.click(); await settle(); });
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/api/bots/scout/android-emulator/open"), expect.objectContaining({ method: "POST" }));
+    expect(document.querySelector('[role="tabpanel"]')?.textContent).toContain("Another bot is using this Phone.");
+  });
+
+  it("opens the configured backup and can return to the virtual display", async () => {
+    phoneUse = { scout: { name: "MausBot_Play", botId: "scout", app: "Instagram" } };
+    panelViewStore.current = "android";
+    const fetch = vi.fn(async (url: string) => Response.json(url.endsWith("/backup") ? {
+      name: "MausBot_Backup", ready: true, app: { label: "Instagram", state: "open", mode: "interactive", fallback: "active" },
+    } : {
+      name: "MausBot_Play", ready: true, app: { label: "Instagram", state: "closed", mode: "interactive", virtual: true, fallback: "available" },
+    }));
+    vi.stubGlobal("fetch", fetch);
+    await open(makeBot());
+    const find = (label: string) => [...document.querySelectorAll("button")].find((item) => item.textContent === label);
+    expect(find("Open on backup Phone")).toBeDefined();
+    await act(async () => { find("Open on backup Phone")?.click(); await settle(); });
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/api/bots/scout/android-emulator/backup"), expect.objectContaining({ method: "POST" }));
+    expect(find("Open on virtual display")).toBeDefined();
+    await act(async () => { find("Open on virtual display")?.click(); await settle(); });
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/api/bots/scout/android-emulator/open"), expect.objectContaining({ method: "POST" }));
+  });
+
+  it("keeps the assigned emulator's Phone tab while the emulator is offline", async () => {
+    emulator = { name: "MausBot_Play", botId: "scout" };
+    panelViewStore.current = "android";
+    vi.stubGlobal("fetch", async () => Response.json({ name: emulator?.name, ready: false }));
+    await open(makeBot());
+    expect(selectedTab()).toBe("Phone");
+    expect(document.querySelector('[role="tabpanel"]')?.textContent).toContain("Start MausBot_Play to see its screen.");
+    expect(panelViewStore.current).toBe("android");
+
+    await open(makeBot({ id: "other" }));
+    expect(selectedTab()).toBe("Screen");
+  });
+
   it("keeps a stored Android view until device discovery completes", async () => {
     panelViewStore.current = "android";
     await check(makeBot(), pendingCheck);

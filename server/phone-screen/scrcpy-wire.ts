@@ -14,11 +14,11 @@ export const deviceSocket = (scid: number) => `localabstract:scrcpy_${scidHex(sc
 export const deviceDir = (scid: number) => `/data/local/tmp/openmausbot-scrcpy-${scidHex(scid)}`;
 
 /** The arguments after `com.genymobile.scrcpy.Server`. `scid` is a 31-bit number. */
-export function serverArgs(scid: number): string[] {
+export function serverArgs(scid: number, virtual = false): string[] {
   return [
     SCRCPY_SERVER.version,
     `scid=${scidHex(scid)}`,
-    "log_level=error",
+    virtual ? "log_level=info" : "log_level=error",
     "tunnel_forward=true",
     "audio=false",
     "control=true",
@@ -26,8 +26,9 @@ export function serverArgs(scid: number): string[] {
     "clipboard_autosync=false",
     "power_on=false",
     "max_size=1280",
-    "max_fps=30",
-    "video_bit_rate=4000000",
+    virtual ? "max_fps=15" : "max_fps=30",
+    virtual ? "video_bit_rate=2000000" : "video_bit_rate=4000000",
+    ...(virtual ? ["new_display=720x1280/320", "vd_system_decorations=false"] : []),
   ];
 }
 
@@ -49,6 +50,7 @@ export const KEYCODES = {
 const INJECT_KEYCODE = 0;
 const INJECT_TEXT = 1;
 const INJECT_TOUCH_EVENT = 2;
+const GET_CLIPBOARD = 8;
 const SET_CLIPBOARD = 9;
 const KEY_DOWN = 0;
 const KEY_UP = 1;
@@ -103,17 +105,29 @@ export const control = {
 
   /** Replaces the phone's clipboard with `text` and pastes it. */
   paste(text: string): Buffer {
-    // Bytes 1 to 8 are a sequence number: scrcpy acknowledges only one other than 0.
-    const head = Buffer.alloc(10);
-    head[0] = SET_CLIPBOARD;
-    head[9] = PASTE;
-    return withText(head, text);
+    return clipboardMessage(text, true, 0n);
+  },
+  writeClipboard(text: string, sequence: bigint): Buffer {
+    return clipboardMessage(text, false, sequence);
+  },
+  readClipboard(): Buffer {
+    return Buffer.from([GET_CLIPBOARD, 0]);
   },
 };
 
+function clipboardMessage(text: string, paste: boolean, sequence: bigint): Buffer {
+    const head = Buffer.alloc(10);
+    head[0] = SET_CLIPBOARD;
+    head.writeBigUInt64BE(sequence, 1);
+    head[9] = paste ? PASTE : 0;
+    return withText(head, text);
+}
+
+export const needsClipboard = (text: string) => !PRINTABLE_ASCII.test(text) || text.length > INJECT_TEXT_MAX_BYTES;
+
 /** The message that enters `text` on the phone. */
 export function textMessage(text: string): Buffer {
-  return PRINTABLE_ASCII.test(text) && text.length <= INJECT_TEXT_MAX_BYTES ? control.text(text) : control.paste(text);
+  return needsClipboard(text) ? control.paste(text) : control.text(text);
 }
 
 export type VideoPacket =

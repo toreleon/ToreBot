@@ -228,6 +228,17 @@ describe("configuration boundaries", () => {
     expect(parseConfigPatch({ customDomain: "https://unverified.example.com", language: "en" })).toEqual({ language: "en" });
     expect(parseStoredConfig({ customDomain: "" })).toEqual({ customDomain: "" });
   });
+  it("loads local Phone Use assignments only from disk and disables malformed assignments", () => {
+    const device = { name: "Fixture_Play", serial: "emulator-5584", adbPath: process.execPath, port: 15037 };
+    const phoneUse = {
+      devices: { phone: device },
+      bindings: { bot: { deviceId: "phone", label: "Instagram", packageName: "com.instagram.android", androidUser: 0, mode: "interactive" } },
+    };
+    expect(parseStoredConfig({}).phoneUse).toBeUndefined();
+    expect(parseStoredConfig({ phoneUse }).phoneUse).toEqual(phoneUse);
+    expect(parseConfigPatch({ phoneUse })).toEqual({});
+    expect(parseStoredConfig({ language: "en", phoneUse: { ...phoneUse, devices: {} } })).toEqual({ language: "en", phoneUse: null });
+  });
   it("keeps supported stored settings and drops unrelated top-level data", () => {
     expect(
       parseStoredConfig({

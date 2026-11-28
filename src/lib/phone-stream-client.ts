@@ -18,11 +18,13 @@ export interface PhoneStreamView {
   readonly frame: PhoneFrameSize | null;
   /** A person holds the phone, from this view or another. */
   readonly held: boolean;
+  readonly inputError?: boolean;
 }
 
 export interface PhoneStreamTarget {
   readonly serial: string;
   readonly canvas: HTMLCanvasElement;
+  readonly path?: string;
 }
 
 /** Input reaches the phone only while it is held; the server drops the rest. */
@@ -154,12 +156,15 @@ export function createPhoneStreamClient(target: PhoneStreamTarget, onChange: (vi
     if (typeof message !== "object" || message === null) return;
     const { type, held } = message as Record<string, unknown>;
     if (type === "control" && typeof held === "boolean" && held !== view.held) change({ held });
+    if (type === "input-error") change({ inputError: true });
   };
 
   function open() {
     retryTimer = null;
     if (ended || socket || document.visibilityState !== "visible") return;
-    const ws = new WebSocket(phoneStreamUrl(target.serial));
+    const ws = new WebSocket(target.path
+      ? `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}${target.path}`
+      : phoneStreamUrl(target.serial));
     ws.binaryType = "arraybuffer";
     socket = ws;
     ws.addEventListener("message", (event) => {
@@ -221,6 +226,7 @@ export function createPhoneStreamClient(target: PhoneStreamTarget, onChange: (vi
     },
     key: (key) => send({ type: "key", key }),
     text: (text) => {
+      if (view.inputError) change({ inputError: false });
       for (const piece of textPieces(text)) send({ type: "text", text: piece });
     },
     stop: () => {

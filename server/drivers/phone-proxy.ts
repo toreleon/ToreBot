@@ -1,21 +1,38 @@
-// First-party Android phone MCP server: physical USB devices only (no emulators, wireless or network ADB).
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { homedir } from "node:os";
 
 import { PHONE_STEP_TOOLS, type PhoneStepTool } from "../../shared/phone-steps.ts";
+import { ANDROID_EMULATOR_APP, ANDROID_EMULATOR_BROKER, ANDROID_EMULATOR_CLAIM, ANDROID_EMULATOR_NOTIFICATION_REVIEW, type AndroidEmulatorClaim } from "../../shared/android-emulator.ts";
 import { CONTROL_ACT_WITHIN_MS, CONTROL_WAIT_MS } from "../control-client.ts";
-import { readStdioLines } from "../stdio-lines.ts";
+import { emulatorAdbArgs, emulatorTransport, parseAndroidEmulator, parseAvd, type AndroidEmulator, type Avd } from "../phone-screen/emulator.ts";
+import { callManagedPhone, runPhoneMcp } from "./phone-proxy-mcp.ts";
+import { displayCommands, openAssignedApp, readToolApp, restrictDevice, type PhoneToolApp } from "./phone-use-app.ts";
 
 type Json = Record<string, unknown>;
 type Device = { serial: string; state: string; model: string; connection: "usb" | "network" | "emulator" };
-type UiNode = { text: string; description: string; id: string; className: string; bounds: [number, number, number, number] };
-type ClaimOutcome = { ok: true } | { ok: false; message: string };
+export type UiNode = {
+  text: string;
+  description: string;
+  id: string;
+  className: string;
+  packageName?: string;
+  password?: boolean;
+  scrollable?: boolean;
+  clickable?: boolean;
+  focused?: boolean;
+  disabled?: boolean;
+  bounds: [number, number, number, number];
+  parent?: UiNode;
+};
+export type ClaimOutcome = { ok: true } | { ok: false; message: string };
 /** `midCall`: the call has already claimed the phone once, so it has no time left to wait for a person to hand it back. */
-type EnsureClaim = (midCall?: boolean) => Promise<ClaimOutcome>;
+export type EnsureClaim = (midCall?: boolean, tool?: string) => Promise<ClaimOutcome>;
 type Adb = typeof runAdb;
-type OnDevice = (serial: string, args: string[], binary?: boolean) => Promise<Buffer>;
+export type OnDevice = (serial: string, args: string[], binary?: boolean) => Promise<Buffer>;
+export type PhoneToolDisplay = { id: number; read(): Promise<UiNode[]>; screenshot(png: boolean): Promise<Buffer>; paste(text: string): Promise<void> };
+type ManagedToolContext = { display?: PhoneToolDisplay; paste?: PhoneToolDisplay["paste"] };
 
 const MAX_ADB_OUTPUT = 16 * 1024 * 1024;
 const PHONE_BUSY_TEXT = "Another thread is using the phone. This call was not performed. Pause phone work until that thread finishes, then read the screen again before acting.";
@@ -23,6 +40,8 @@ const PHONE_PERSON_TEXT = "A person has taken control of the phone, so this call
   `To wait, call read_screen: each phone call waits up to ${CONTROL_WAIT_MS / 1000} seconds and returns as soon as they hand the phone back. ` +
   "Meanwhile you may work on anything that does not need the phone.";
 const PHONE_HANDED_BACK_TEXT = "The person has handed the phone back. This call was NOT performed: the screen may have changed. Call read_screen, then continue the task.";
+const EMULATOR_PERSON_TEXT = "A person took control during this call. This action was not performed. Call read_screen to take control again and see the current screen.";
+const EMULATOR_HANDED_BACK_TEXT = "The emulator is back under agent control. This action was not performed because the screen may have changed. Call read_screen before continuing.";
 const PHONE_WAITED_TEXT = "The phone is free now, but this call had to wait for it, so it was NOT performed. " +
   "Call again: the next call goes through at once. If you meant to tap or type from an earlier read_screen, call read_screen again first: the screen may have changed while you waited.";
 /** Past the harness's longest answer, so a claim it still legitimately holds is never cut off. */
@@ -51,6 +70,9 @@ const KEYCODES: Record<string, string> = {
   wakeup: "KEYCODE_WAKEUP",
 };
 const KNOWN_PACKAGES: Record<string, string> = {
+  googleplay: "com.android.vending",
+  googleplaystore: "com.android.vending",
+  playstore: "com.android.vending",
   skyscanner: "net.skyscanner.android.main",
   uber: "com.ubercab",
 };
@@ -65,6 +87,7 @@ export function resolveAdbPath(env: NodeJS.ProcessEnv = process.env, platform = 
   const candidates = [
     env.OMB_ADB_PATH,
     env.OMB_RESOURCES_PATH && join(env.OMB_RESOURCES_PATH, "android-platform-tools", platform, executable),
+    env.ANDROID_HOME && join(env.ANDROID_HOME, "platform-tools", executable),
     ...(env.PATH ?? "").split(delimiter).map((entry) => entry && join(entry, executable)),
     platform === "darwin" && join(home, "Library/Android/sdk/platform-tools/adb"),
     platform === "darwin" && "/opt/homebrew/bin/adb",
@@ -80,8 +103,7 @@ export function resolveAdbPath(env: NodeJS.ProcessEnv = process.env, platform = 
   return null;
 }
 
-async function runAdb(args: string[], options: { binary?: boolean; timeoutMs?: number } = {}): Promise<Buffer> {
-  const adb = resolveAdbPath();
+export async function runPhoneAdb(args: string[], options: { binary?: boolean; timeoutMs?: number } = {}, adb = resolveAdbPath()): Promise<Buffer> {
   if (!adb) throw new Error("Android platform tools are unavailable. Reopen OpenMausBot or install adb.");
   return new Promise((resolve, reject) => {
     const child = spawn(adb, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -110,6 +132,8 @@ async function runAdb(args: string[], options: { binary?: boolean; timeoutMs?: n
     });
   });
 }
+
+const runAdb = runPhoneAdb;
 
 export function parseDevices(output: string): Device[] {
   const devices: Device[] = [];
@@ -142,7 +166,7 @@ async function usbDevices(adb: Adb) {
   return parseDevices((await adb(["devices", "-l"])).toString("utf8")).filter((device) => device.connection === "usb");
 }
 
-async function readySerial(adb: Adb, requested?: unknown): Promise<string> {
+async function readySerial(adb: Adb, requested: unknown): Promise<string> {
   const devices = await usbDevices(adb);
   const serial = typeof requested === "string" && requested ? requested : process.env.PH_ANDROID_SERIAL;
   const candidates = serial ? devices.filter((device) => device.serial === serial) : devices;
@@ -154,11 +178,15 @@ async function readySerial(adb: Adb, requested?: unknown): Promise<string> {
   return device.serial;
 }
 
-// A call runs several commands and a person may take the phone between two of them, so each one asks again.
-const claimedDevice = (ensureClaim: EnsureClaim, adb: Adb): OnDevice => async (serial, args, binary = false) => {
+async function checkPhoneClaim(ensureClaim: EnsureClaim): Promise<void> {
   const claim = await ensureClaim(true);
   if (!claim.ok) throw new Error(claim.message);
-  return adb(["-s", serial, ...args], { binary });
+}
+
+// A call runs several commands and a person may take the phone between two of them, so each one asks again.
+const claimedDevice = (ensureClaim: EnsureClaim, adb: Adb, target: string[]): OnDevice => async (_serial, args, binary = false) => {
+  await checkPhoneClaim(ensureClaim);
+  return adb([...target, ...args], { binary });
 };
 
 type Shell = (...command: string[]) => Promise<string>;
@@ -178,10 +206,15 @@ async function waitForInputState(shell: Shell, ready: (inputState: string) => bo
   }
 }
 
-export async function typePhoneText(shell: Shell, text: string, clear = false, unclaimed: Shell = shell): Promise<string> {
+export async function typePhoneText(shell: Shell, text: string, clear = false, unclaimed: Shell = shell, paste?: PhoneToolDisplay["paste"]): Promise<string> {
   if (!text || [...text].length > 256) throw new Error("Android text must be 1 to 256 characters");
   if (!clear && SAFE_TEXT.test(text)) {
     await shell("input", "text", text.replaceAll(" ", "%s"));
+    return "Typed text into the focused Android field";
+  }
+  if (paste) {
+    if (clear) await shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A");
+    await paste(text);
     return "Typed text into the focused Android field";
   }
   const keyboard = (await shell("settings", "get", "secure", "default_input_method")).trim();
@@ -274,53 +307,73 @@ async function launchablePackages(onDevice: OnDevice, serial: string) {
   return parseLaunchablePackages(output.toString("utf8"));
 }
 
+const XML_ENTITIES = new Map([["quot", '"'], ["apos", "'"], ["lt", "<"], ["gt", ">"], ["amp", "&"]]);
+
 function decodeXml(value: string) {
-  return value
-    .replaceAll("&quot;", '"')
-    .replaceAll("&apos;", "'")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
+  return value.replace(/&(quot|apos|lt|gt|amp|#\d+|#x[0-9a-fA-F]+);/g, (entity, reference: string) => {
+    const named = XML_ENTITIES.get(reference);
+    if (named !== undefined) return named;
+    const code = reference.startsWith("#x") ? Number.parseInt(reference.slice(2), 16) : Number(reference.slice(1));
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+  });
 }
 
-export function parseUiNodes(xml: string): UiNode[] {
+export function parseUiNodes(xml: string, includeParents = false): UiNode[] {
   const nodes: UiNode[] = [];
-  for (const match of xml.matchAll(/<node\s+([^>]+?)\/?\s*>/g)) {
+  const parents: Array<UiNode | undefined> = [];
+  for (const match of xml.matchAll(/<node\s+((?:"[^"]*"|[^">])*)>|<\/node\s*>/g)) {
+    if (match[1] === undefined) {
+      parents.pop();
+      continue;
+    }
     const attributes: Record<string, string> = {};
     for (const attribute of match[1].matchAll(/([\w:-]+)="([^"]*)"/g)) {
       attributes[attribute[1]] = decodeXml(attribute[2]);
     }
     const bounds = /^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/.exec(attributes.bounds ?? "");
-    if (!bounds) continue;
-    const text = attributes.text ?? "";
-    const description = attributes["content-desc"] ?? "";
-    if (!text && !description && !attributes["resource-id"]) continue;
-    nodes.push({
-      text,
-      description,
+    const parent = parents.at(-1);
+    const node: UiNode | undefined = bounds ? {
+      text: attributes.text ?? "",
+      description: attributes["content-desc"] ?? "",
       id: attributes["resource-id"] ?? "",
       className: attributes.class ?? "",
+      ...(attributes.package ? { packageName: attributes.package } : {}),
+      ...(attributes.password === "true" ? { password: true } : {}),
+      ...(includeParents && attributes.scrollable === "true" ? { scrollable: true } : {}),
+      ...(includeParents && attributes.clickable === "true" ? { clickable: true } : {}),
+      ...(includeParents && attributes.focused === "true" ? { focused: true } : {}),
+      ...(includeParents && attributes.enabled === "false" ? { disabled: true } : {}),
+      ...(parent ? { parent } : {}),
       bounds: [Number(bounds[1]), Number(bounds[2]), Number(bounds[3]), Number(bounds[4])],
-    });
+    } : undefined;
+    if (includeParents && !match[0].endsWith("/>")) parents.push(node ?? parent);
+    if (node && (node.text || node.description || node.id || node.clickable)) nodes.push(node);
   }
   return nodes;
 }
 
-async function readNodes(onDevice: OnDevice, serial: string) {
+async function readScreenXml(onDevice: OnDevice, serial: string, remotePath = "/data/local/tmp/openmaus-window.xml") {
   const streamed = (await onDevice(serial, ["shell", "uiautomator", "dump", "/dev/tty"])).toString("utf8");
   const streamedStart = streamed.indexOf("<?xml");
-  if (streamedStart >= 0) return parseUiNodes(streamed.slice(streamedStart));
-
-  const remotePath = "/data/local/tmp/openmaus-window.xml";
-  const saved = (await onDevice(serial, ["shell", `rm -f ${remotePath}; uiautomator dump ${remotePath} >/dev/null && cat ${remotePath}; status=$?; rm -f ${remotePath}; exit $status`])).toString("utf8");
-  const savedStart = saved.indexOf("<?xml");
-  return parseUiNodes(savedStart >= 0 ? saved.slice(savedStart) : saved);
+  if (streamedStart >= 0) return streamed.slice(streamedStart);
+  return readScreenFile(onDevice, serial, remotePath);
 }
 
-function nodeLines(nodes: UiNode[]) {
+async function readScreenFile(onDevice: OnDevice, serial: string, remotePath: string) {
+  const saved = (await onDevice(serial, ["shell", `rm -f ${remotePath}; uiautomator dump ${remotePath} >/dev/null && cat ${remotePath}; status=$?; rm -f ${remotePath}; exit $status`])).toString("utf8");
+  const savedStart = saved.indexOf("<?xml");
+  return savedStart >= 0 ? saved.slice(savedStart) : saved;
+}
+
+async function readNodes(onDevice: OnDevice, serial: string, app?: PhoneToolApp, display?: PhoneToolDisplay) {
+  const nodes = display ? await display.read() : parseUiNodes(await readScreenXml(onDevice, serial), Boolean(app));
+  return app ? nodes.filter((node) => node.packageName === app.packageName && !node.password) : nodes;
+}
+
+function nodeLines(nodes: UiNode[], withIds = false) {
   return nodes.slice(0, 250).map((node, index) => {
     const label = [node.text, node.description].filter(Boolean).join(" · ");
-    return `${index}: ${JSON.stringify(label || node.id)} bounds=${node.bounds.join(",")} class=${node.className}`;
+    return `${index}: ${JSON.stringify(label || node.id)}${withIds && label && node.id ? ` id=${node.id}` : ""} bounds=${node.bounds.join(",")} class=${node.className}`;
   }).join("\n") || "No accessible Android UI text is visible.";
 }
 
@@ -460,7 +513,7 @@ export const TOOLS = [
   },
 ] as const;
 
-type ToolResult = { content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; isError?: boolean };
+export type ToolResult = { content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; isError?: boolean };
 const textResult = (text: string, isError = false): ToolResult => ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) });
 
 const isStepAction = (value: unknown): value is StepAction => STEP_ACTIONS.includes(value as StepAction);
@@ -521,28 +574,35 @@ function parseStep(raw: unknown, n: number): PhoneStep {
 export function createPhoneClaim(
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
+  managedEmulator = false,
 ): EnsureClaim {
   const url = env.OMB_HARNESS_URL?.trim();
-  const token = env.OMB_PHONE_TOKEN?.trim();
+  const token = (managedEmulator ? env.OMB_ANDROID_EMULATOR_TOKEN : env.OMB_PHONE_TOKEN)?.trim();
   if (!url || !token) {
-    return async () => ({ ok: true });
+    return managedEmulator
+      ? async () => ({ ok: false, message: "OpenMausBot could not reserve the Android emulator. Start a new turn." })
+      : freeClaim;
   }
-  return async (midCall = false) => {
+  return async (midCall = false, tool) => {
     try {
       const asked = Date.now();
-      const response = await fetchImpl(new URL("/api/internal/phone/claim", url), {
+      const body: AndroidEmulatorClaim = { wait: midCall ? false : undefined, tool: managedEmulator ? tool : undefined };
+      const response = await fetchImpl(new URL(managedEmulator ? ANDROID_EMULATOR_CLAIM : "/api/internal/phone/claim", url), {
         method: "POST",
         redirect: "error",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: midCall ? '{"wait":false}' : "{}",
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(CLAIM_TIMEOUT_MS),
       });
-      if (response.ok) return Date.now() - asked > CONTROL_ACT_WITHIN_MS ? { ok: false, message: PHONE_WAITED_TEXT } : { ok: true };
+      if (response.ok) {
+        const freshView = managedEmulator && (tool === "open_app" || tool === "read_screen" || tool === "screenshot");
+        return !freshView && Date.now() - asked > CONTROL_ACT_WITHIN_MS ? { ok: false, message: PHONE_WAITED_TEXT } : { ok: true };
+      }
       if (response.status === 409) return { ok: false, message: PHONE_BUSY_TEXT };
       if (response.status === 423) {
         const reason = ((await response.json().catch(() => null)) as { reason?: unknown } | null)?.reason;
-        if (reason === "person") return { ok: false, message: PHONE_PERSON_TEXT };
-        if (reason === "handed-back") return { ok: false, message: PHONE_HANDED_BACK_TEXT };
+        if (reason === "person") return { ok: false, message: managedEmulator ? EMULATOR_PERSON_TEXT : PHONE_PERSON_TEXT };
+        if (reason === "handed-back") return { ok: false, message: managedEmulator ? EMULATOR_HANDED_BACK_TEXT : PHONE_HANDED_BACK_TEXT };
       }
       if (response.status === 401 || response.status === 403) {
         return { ok: false, message: "This turn no longer has phone access. Start a new turn to use the phone." };
@@ -560,8 +620,8 @@ async function wait(requested: unknown): Promise<string> {
   return seconds < Number(requested) ? `Waited ${seconds} s (a wait is at most ${MAX_WAIT_SECONDS} s)` : `Waited ${seconds} s`;
 }
 
-const actOn = (onDevice: OnDevice, unclaimed: OnDevice) => async (serial: string, { action, ...fields }: PhoneStep): Promise<string> => {
-  const [first] = (await callToolOn(onDevice, unclaimed, serial, action, fields)).content;
+const actOn = (onDevice: OnDevice, unclaimed: OnDevice, app?: PhoneToolApp, launchDevice?: OnDevice, managed?: ManagedToolContext) => async (serial: string, { action, ...fields }: PhoneStep): Promise<string> => {
+  const [first] = (await callToolOn(onDevice, unclaimed, serial, action, fields, app, launchDevice, managed)).content;
   return first.type === "text" ? first.text : "";
 };
 
@@ -597,36 +657,52 @@ export async function runSteps(
   return textResult(lines.join("\n"));
 }
 
-async function callTool(name: string, args: Json, adb: Adb, onDevice: OnDevice, ensureClaim: EnsureClaim): Promise<ToolResult> {
+const freeClaim: EnsureClaim = async () => ({ ok: true });
+
+async function callTool(name: string, args: Json, adb: Adb, ensureClaim: EnsureClaim, emulator?: Avd | AndroidEmulator, app?: PhoneToolApp, managed?: ManagedToolContext): Promise<ToolResult> {
+  const available = Boolean((emulator && "adbPath" in emulator ? emulator.adbPath : resolveAdbPath()));
+  const transport = () => emulator && available ? emulatorTransport(async (argv) => (await adb(argv)).toString("utf8"), emulator) : null;
   if (name === "status") {
-    const available = Boolean(resolveAdbPath());
-    const devices = available ? await usbDevices(adb) : [];
-    return textResult(JSON.stringify({ available, devices }, null, 2));
+    const guest = await transport();
+    const devices = emulator
+      ? guest ? [{ serial: emulator.serial, state: "device", connection: "emulator", model: guest.model }] : []
+      : await usbDevices(adb);
+    return textResult(JSON.stringify({ available, devices, ...(emulator ? { avd: emulator.name } : {}) }, null, 2));
   }
+  const steps = name === "batch" ? parseSteps(args.steps) : null;
+  const serial = emulator?.serial ?? await readySerial(adb, args.serial);
+  const guest = await transport();
+  if (emulator && (!guest || (args.serial && args.serial !== serial))) {
+    throw new Error(`Start the ${emulator.name} Android emulator and check its status.`);
+  }
+  const target = guest ? ["-t", guest.id] : ["-s", serial];
+  const launchDevice = claimedDevice(ensureClaim, adb, target);
+  const display = managed?.display;
+  const guarded = app ? restrictDevice(launchDevice, app, display?.id) : launchDevice;
+  const onDevice = display ? displayCommands(guarded, display.id) : guarded;
   // Security: this sends a command without asking for the phone claim, so a person's hold does not stop it.
   // Only type_text's keyboard restore may use it: it puts back what that call changed.
-  const unclaimed: OnDevice = (serial, command) => adb(["-s", serial, ...command]);
-  if (name === "batch") {
-    const steps = parseSteps(args.steps);
-    return runSteps(await readySerial(adb, args.serial), steps, ensureClaim, actOn(onDevice, unclaimed));
-  }
-  const serial = await readySerial(adb, args.serial);
-  return callToolOn(onDevice, unclaimed, serial, name, args);
+  const unclaimed: OnDevice = (_serial, command) => adb([...target, ...command]);
+  if (steps) return runSteps(serial, steps, ensureClaim, actOn(onDevice, unclaimed, app, launchDevice, managed));
+  return callToolOn(onDevice, unclaimed, serial, name, args, app, launchDevice, managed);
 }
 
-async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: string, name: string, args: Json): Promise<ToolResult> {
-  if (name === "read_screen") return textResult(nodeLines(await readNodes(onDevice, serial)));
+async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: string, name: string, args: Json, app?: PhoneToolApp, launchDevice = onDevice, managed?: ManagedToolContext): Promise<ToolResult> {
+  const display = managed?.display;
+  if (name === "read_screen") return textResult(nodeLines(await readNodes(onDevice, serial, app, display), Boolean(app)));
   if (name === "screenshot") {
-    const png = await onDevice(serial, ["exec-out", "screencap", "-p"], true);
+    const png = display ? await display.screenshot(true) : await onDevice(serial, ["exec-out", "screencap", "-p"], true);
     if (!png.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Android returned an invalid screenshot");
     return { content: [{ type: "text", text: `Android screenshot from ${serial}` }, { type: "image", data: png.toString("base64"), mimeType: "image/png" }] };
   }
   if (name === "list_apps") {
+    if (app) throw new Error("This Phone tool is scoped to the assigned app.");
     const packages = await launchablePackages(onDevice, serial);
     const query = typeof args.query === "string" ? args.query : "";
     return textResult((query ? findPackages(query, packages) : packages).join("\n") || "No matching launchable app found");
   }
   if (name === "open_app") {
+    if (app) return textResult(await openAssignedApp(launchDevice, serial, app, args.name, display?.id));
     const appName = String(args.name ?? "").trim();
     if (!appName) throw new Error("name is required");
     const target = launchTarget(appName, await launchablePackages(onDevice, serial));
@@ -637,7 +713,7 @@ async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: strin
     const query = String(args.text ?? "").trim().toLowerCase();
     if (!query) throw new Error("text is required");
     const exact = args.exact === true;
-    const hits = (await readNodes(onDevice, serial)).filter((node) => {
+    const hits = (await readNodes(onDevice, serial, app, display)).filter((node) => {
       const labels = [node.text, node.description].filter(Boolean).map((value) => value.toLowerCase());
       return labels.some((label) => exact ? label === query : label.includes(query));
     });
@@ -678,67 +754,62 @@ async function callToolOn(onDevice: OnDevice, unclaimed: OnDevice, serial: strin
     const sent = [x, y, x + move.dx * distance, y + move.dy * distance, or(args.duration_ms, 260)].map((value) => String(Math.round(value)));
     await onDevice(serial, ["shell", "input", "swipe", ...sent]);
     const chosen = [args.x, args.y, args.distance, args.duration_ms].some(given);
-    return textResult(chosen ? `Swiped from ${sent[0]},${sent[1]} to ${sent[2]},${sent[3]} in ${sent[4]} ms` : `Swiped ${direction}`);
+    const result = chosen ? `Swiped from ${sent[0]},${sent[1]} to ${sent[2]},${sent[3]} in ${sent[4]} ms` : `Swiped ${direction}`;
+    return textResult(result);
   }
-  if (name === "type_text") return textResult(await typePhoneText(deviceShell(onDevice, serial), String(args.text ?? ""), args.clear === true, deviceShell(unclaimed, serial)));
+  if (name === "type_text") return textResult(await typePhoneText(deviceShell(onDevice, serial), String(args.text ?? ""), args.clear === true, deviceShell(unclaimed, serial), managed?.paste));
   if (name === "press") {
     const key = String(args.key ?? "").toLowerCase();
-    if (!KEYCODES[key]) throw new Error("Unsupported Android key");
+    if (!Object.hasOwn(KEYCODES, key) || (display?.id && ["home", "recent", "sleep", "wakeup"].includes(key))) throw new Error("Unsupported Android key");
     await onDevice(serial, ["shell", "input", "keyevent", KEYCODES[key]]);
     return textResult(`Pressed ${key}`);
   }
   throw new Error(`Unknown phone tool: ${name}`);
 }
 
-export async function callPhoneTool(name: string, args: Json, ensureClaim: EnsureClaim, adb: Adb = runAdb): Promise<ToolResult> {
-  const claim = await ensureClaim();
+export async function callPhoneTool(name: string, args: Json, ensureClaim: EnsureClaim, adb: Adb = runAdb, emulator?: Avd | AndroidEmulator, app?: PhoneToolApp, managed?: ManagedToolContext): Promise<ToolResult> {
+  const tool = phoneClaimTool(name, args);
+  const claim = emulator ? await ensureClaim(false, tool) : await ensureClaim();
   if (!claim.ok) return textResult(claim.message, true);
   try {
-    return await callTool(name, args, adb, claimedDevice(ensureClaim, adb), ensureClaim);
+    return await callTool(name, args, adb, ensureClaim, emulator, app, managed);
   } catch (error) {
     return textResult(error instanceof Error ? error.message : String(error), true);
   }
 }
 
-const send = (message: Json) => process.stdout.write(`${JSON.stringify(message)}\n`);
-const ok = (id: unknown, result: unknown) => send({ jsonrpc: "2.0", id, result });
-const rpcError = (id: unknown, code: number, message: string) => send({ jsonrpc: "2.0", id, error: { code, message } });
+export function phoneClaimTool(name: string, args: Json): string {
+  const steps = name === "batch" ? parseJson(args.steps) : undefined;
+  const first = Array.isArray(steps) ? (parseJson(steps[0]) as PhoneStep | undefined)?.action : undefined;
+  return first === "open_app" || first === "read_screen" ? first : name;
+}
 
-// MCP: a client that gives up on a call sends notifications/cancelled with that call's request id.
-const callsCancelled = new Map<unknown, boolean>();
-
-async function handle(message: Json, ensureClaim: EnsureClaim) {
-  const id = message.id;
-  const method = message.method;
-  const params = (message.params ?? {}) as Json;
-  if (method === "initialize") return ok(id, { protocolVersion: String(params.protocolVersion ?? "2024-11-05"), capabilities: { tools: {} }, serverInfo: { name: "openmausbot-phone", version: "1" } });
-  if (method === "notifications/cancelled" && callsCancelled.has(params.requestId)) callsCancelled.set(params.requestId, true);
-  if (method === "notifications/initialized" || method === "notifications/cancelled") return;
-  if (method === "ping") return ok(id, {});
-  if (method === "tools/list") return ok(id, { tools: TOOLS });
-  if (method === "tools/call") {
-    const name = String(params.name ?? "");
-    if (!TOOLS.some((tool) => tool.name === name)) return rpcError(id, -32602, `Unknown tool: ${name}`);
-    if (name === "batch") callsCancelled.set(id, false);
-    const stillWanted: EnsureClaim = async (midCall) => {
-      const stillClaimed = await ensureClaim(midCall);
-      return callsCancelled.get(id) ? { ok: false, message: "The client cancelled this call." } : stillClaimed;
-    };
-    try {
-      return ok(id, await callPhoneTool(name, (params.arguments ?? {}) as Json, stillWanted));
-    } finally {
-      callsCancelled.delete(id);
-    }
-  }
-  if (id !== undefined) rpcError(id, -32601, `Method not found: ${String(method)}`);
+function start(emulator?: Avd | AndroidEmulator) {
+  const managed = emulator && "adbPath" in emulator ? emulator : null;
+  const adb: Adb = managed ? (args, options) => runAdb([...emulatorAdbArgs(managed), ...args], options, managed.adbPath) : runAdb;
+  const ensureClaim = emulator && !managed ? freeClaim : createPhoneClaim(process.env, fetch, Boolean(managed));
+  const app = managed ? readToolApp(process.env[ANDROID_EMULATOR_APP]) : undefined;
+  const review = managed && process.env[ANDROID_EMULATOR_NOTIFICATION_REVIEW] === "1";
+  const broker = managed && app && process.env[ANDROID_EMULATOR_BROKER] === "1";
+  const tools = review ? TOOLS.filter((tool) => ["status", "open_app", "read_screen"].includes(tool.name))
+    : TOOLS.filter((tool) => !app || tool.name !== "list_apps");
+  runPhoneMcp({
+    managed: Boolean(emulator), emulatorName: emulator?.name, tools, ensureClaim,
+    instructions: app ? `Work in ${app.label} (${app.packageName}) on the assigned phone. Open the app and read its current screen before acting.`
+      : emulator ? `Use these tools for ${emulator.name}. Read the current screen before acting. A person can sign in using Phone.` : undefined,
+    call: (name, args, claim, signal) => broker ? callManagedPhone(name, args, signal) : callPhoneTool(name, args, claim, adb, emulator, app),
+  });
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && /phone-proxy\.(?:ts|js)$/.test(process.argv[1])) {
-  const ensureClaim = createPhoneClaim();
-  readStdioLines(process.stdin, (line) => {
-    try {
-      const message = JSON.parse(line) as Json;
-      void handle(message, ensureClaim).catch((error) => rpcError(message.id, -32603, error instanceof Error ? error.message : String(error)));
-    } catch {}
-  });
+  const args = process.argv.slice(2);
+  const [flag, name, serial, adbPath, port] = args;
+  const avd = args.length === 3 && flag === "--avd" ? parseAvd(name, serial)
+    : args.length === 5 && flag === "--managed-avd" ? parseAndroidEmulator(name, serial, adbPath, Number(port)) : null;
+  if (args.length === 0) start();
+  else if (avd) start(avd);
+  else {
+    process.stderr.write("Usage: phone-proxy [--avd <name> <emulator-serial>]\n");
+    process.exitCode = 2;
+  }
 }

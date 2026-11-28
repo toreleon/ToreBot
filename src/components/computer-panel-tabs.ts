@@ -63,9 +63,10 @@ export function useAndroidTabFallback(
   botId: string,
   status: AndroidUsbDevicesStatus,
   setView: (view: ComputerPanelView) => void,
+  hasEmulator = false,
 ): void {
   // A failed or missing adb also reports no devices, so only a clean check proves the phone is gone.
-  const confirmedGone = status.scanned && status.devices.length === 0
+  const confirmedGone = !hasEmulator && status.scanned && status.devices.length === 0
     && status.reasonCode !== "adb-unavailable" && status.reasonCode !== "adb-failed";
   useEffect(() => {
     // Read storage, not render state: a focus effect in the same commit may have stored a newer view.

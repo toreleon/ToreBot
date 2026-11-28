@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ANDROID_EMULATOR_CLAIM } from "../../shared/android-emulator.ts";
 import { createPhoneHold } from "../phone-screen/hold.ts";
 import { TurnResources, type TurnOwner } from "../turn-resources.ts";
 import { createPhoneGate } from "./phone-gate.ts";
 import { PASS } from "./table.ts";
 
 const PHONE = "computer:phone";
+const EMULATOR = "computer:android-emulator";
 const SECOND = 1000;
 const CLAIMED = { status: 200, body: { claimed: true } };
 const BUSY = { status: 409, body: { error: "another thread is using the phone" } };
@@ -16,15 +18,17 @@ const MID_CALL = { wait: false };
 
 const turn = (threadId: string, generation = "1"): TurnOwner => ({ threadId, generation });
 
-function phone(enabled = true) {
+function phone({ enabled = true, automaticHandoff = false } = {}) {
   const resources = new TurnResources();
   const hold = createPhoneHold({ onChange: (held) => gate.holdChanged(held) });
-  const gate = createPhoneGate({ enabled: () => enabled, hold, resources, claim: (owner, resource) => resources.claim(resource, owner) });
-  const request = async (owner: TurnOwner, options: { method?: string; path?: string; signal?: AbortSignal; active?: () => boolean; body?: unknown } = {}) => {
+  const target = automaticHandoff ? { path: ANDROID_EMULATOR_CLAIM, resource: EMULATOR } : undefined;
+  const gate = createPhoneGate({ enabled: () => enabled, hold, resources, claim: (owner, resource) => resources.claim(resource, owner), target, automaticHandoff });
+  const request = async (owner: TurnOwner, options: { method?: string; path?: string; signal?: AbortSignal; active?: () => boolean; body?: unknown; personTurn?: boolean } = {}) => {
     const json = vi.fn();
     const outcome = await gate.internal({
-      method: options.method ?? "POST", path: options.path ?? "/api/internal/phone/claim", res: {} as never, json, turn: owner,
+      method: options.method ?? "POST", path: options.path ?? target?.path ?? "/api/internal/phone/claim", res: {} as never, json, turn: owner,
       signal: options.signal ?? new AbortController().signal,
+      personTurn: options.personTurn,
       requireActive: () => { if (options.active && !options.active()) throw TURN_ENDED; },
       readBody: async () => options.body ?? {},
     });
@@ -216,7 +220,7 @@ describe("the phone claim while a person holds the phone", () => {
 
 describe("the phone claim with the feature off", () => {
   it("claims and refuses a busy phone as before", async () => {
-    const { resources, claim } = phone(false);
+    const { resources, claim } = phone({ enabled: false });
     const a = turn("a");
     expect(await claim(a)).toEqual(CLAIMED);
     expect(await claim(a)).toEqual(CLAIMED);
@@ -226,7 +230,7 @@ describe("the phone claim with the feature off", () => {
   });
 
   it("neither waits for a hold nor refuses for a hand-back", async () => {
-    const { hold, claim } = phone(false);
+    const { hold, claim } = phone({ enabled: false });
     const a = turn("a");
     hold.take();
     expect(await claim(a)).toEqual(CLAIMED);
@@ -234,5 +238,58 @@ describe("the phone claim with the feature off", () => {
     hold.release();
     expect(await claim(a)).toEqual(CLAIMED);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("automatic handoff on the Android emulator", () => {
+  it("leaves manual control and the turn's claim alone during a status check", async () => {
+    const { hold, claim, resources } = phone({ automaticHandoff: true });
+    hold.take();
+    expect(await claim(turn("a"), { body: { tool: "status" } })).toEqual({ status: 200, body: { allowed: true } });
+    expect(hold.held).toBe(true);
+    expect(resources.free(EMULATOR)).toBe(true);
+  });
+
+  it.each(["read_screen", "screenshot", "open_app"])("hands control back in time for %s and its commands", async (tool) => {
+    const { hold, claim, resources } = phone({ automaticHandoff: true });
+    const personTurn = turn("a");
+    hold.take();
+    expect(await claim(personTurn, { body: { tool }, personTurn: true })).toEqual(CLAIMED);
+    expect(hold.held).toBe(false);
+    expect(resources.holder(EMULATOR)).toBe(personTurn);
+    expect(await claim(personTurn, { body: MID_CALL })).toEqual(CLAIMED);
+  });
+
+  it("keeps an interrupted call paused and asks for the current screen before a new tap", async () => {
+    const { hold, claim } = phone({ automaticHandoff: true });
+    const a = turn("a");
+    const tap = { body: { tool: "tap" } };
+    expect(await claim(a, tap)).toEqual(CLAIMED);
+    hold.take();
+    expect(await claim(a, { body: MID_CALL })).toEqual(PERSON);
+    expect(hold.held).toBe(true);
+    expect(await claim(a, tap)).toEqual(HANDED_BACK);
+    expect(hold.held).toBe(false);
+    expect(await claim(a, tap)).toEqual(HANDED_BACK);
+    expect(await claim(a, { body: { tool: "read_screen" } })).toEqual(CLAIMED);
+    expect(await claim(a, tap)).toEqual(CLAIMED);
+  });
+
+  it("leaves the hold in place for a competing, expired, or cancelled claim", async () => {
+    const { hold, claim, resources } = phone({ automaticHandoff: true });
+    const a = turn("a");
+    const b = turn("b");
+    const body = { tool: "read_screen" };
+    expect(await claim(a, { body })).toEqual(CLAIMED);
+    hold.take();
+    expect(await claim(b, { body })).toEqual(BUSY);
+    expect(resources.holder(EMULATOR)).toBe(a);
+    expect(hold.held).toBe(true);
+    resources.release(a);
+    const active = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    await expect(claim(b, { body, active })).rejects.toBe(TURN_ENDED);
+    await claim(b, { body, signal: AbortSignal.abort() });
+    expect(hold.held).toBe(true);
+    expect(resources.free(EMULATOR)).toBe(true);
   });
 });
