@@ -220,6 +220,7 @@ export function LiveCallBar({ bot }: { bot: Bot }) {
         <div className="absolute bottom-full right-0 z-40 mb-2">
           <LiveCallSettings
             bot={bot}
+            voiceSource={media.voiceSource}
             onClose={() => {
               setSettingsOpen(false);
               gearRef.current?.focus();

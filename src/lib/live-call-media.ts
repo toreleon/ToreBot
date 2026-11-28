@@ -24,6 +24,7 @@ export interface LiveMediaState {
   botId: string | null;
   threadId: string | null;
   provider?: LiveProvider;
+  voiceSource?: LiveCallState["voiceSource"];
   startedAt: number | null;
   muted: boolean;
   caption: string;
@@ -150,10 +151,22 @@ export function resetLiveMedia(): void {
   serverAttached = false;
 }
 
-export function applyCaption(current: { caption: string; heard: string }, event: { type?: unknown; delta?: unknown }): { caption: string; heard: string } {
-  const delta = typeof event.delta === "string" ? event.delta : "";
-  if (event.type === "session.output_transcript.delta") return { caption: (current.caption + delta).slice(-CAPTION_CHARS), heard: "" };
-  if (event.type === "session.input_transcript.delta") return { caption: current.caption, heard: (current.heard + delta).slice(-HEARD_CHARS) };
+type CaptionEvent = { type?: unknown; delta?: unknown; item?: { text?: unknown }; turn?: { role?: unknown; transcript?: unknown } };
+
+function userCaption(event: CaptionEvent): boolean {
+  return event.type === "session.input_transcript.delta" || event.type === "input_transcript.added"
+    || (event.type === "turn.done" && event.turn?.role === "user");
+}
+
+export function applyCaption(current: { caption: string; heard: string }, event: CaptionEvent): { caption: string; heard: string } {
+  if (event.type === "turn.done" && typeof event.turn?.transcript === "string") {
+    if (event.turn.role === "user") return { ...current, heard: event.turn.transcript.slice(-HEARD_CHARS) };
+    if (event.turn.role === "assistant") return { caption: event.turn.transcript.slice(-CAPTION_CHARS), heard: "" };
+  }
+  const text = event.delta ?? event.item?.text;
+  const delta = typeof text === "string" ? text : "";
+  if (event.type === "session.output_transcript.delta" || event.type === "output_transcript.added") return { caption: (current.caption + delta).slice(-CAPTION_CHARS), heard: "" };
+  if (userCaption(event)) return { caption: current.caption, heard: (current.heard + delta).slice(-HEARD_CHARS) };
   return current;
 }
 
@@ -216,8 +229,10 @@ export async function startLiveCall(target: { botId: string; threadId: string; p
     };
     connection.onconnectionstatechange = () => {
       if (mine !== generation) return;
-      if (connection.connectionState === "connected") stopConnectWait();
-      else if (connection.connectionState === "failed") void dropped(t("call.live.dropped"));
+      if (connection.connectionState === "connected") {
+        stopConnectWait();
+        goLiveWhenReady();
+      } else if (connection.connectionState === "failed") void dropped(t("call.live.dropped"));
     };
     for (const track of stream.getAudioTracks()) connection.addTrack(track, stream);
     // the event channel must exist before the offer is created
@@ -244,13 +259,14 @@ export async function startLiveCall(target: { botId: string; threadId: string; p
       return;
     }
     const seen = serverCall;
-    set({ callId: result.call.callId });
+    set({ callId: result.call.callId, ...(result.call.voiceSource ? { voiceSource: result.call.voiceSource } : {}) });
     applyServerCall(result.call);
     // The SSE frame can overtake this response; it was ignored then because the id was not known yet.
     if (seen?.callId === result.call.callId) applyServerCall(seen);
     if (mine !== generation) return;
     await connection.setRemoteDescription({ type: "answer", sdp: result.transport.sdp });
     if (mine !== generation) return;
+    goLiveWhenReady();
     if (connection.connectionState !== "connected") {
       connectTimer = setTimeout(() => {
         if (mine === generation) void dropped(t("call.live.droppedNoAudio"));
@@ -439,7 +455,9 @@ function applyServerCall(call: LiveCallState | null) {
 }
 
 function goLiveWhenReady() {
-  if (state.phase !== "starting" || !serverAttached || (channel?.readyState !== "open" && !fishConnected)) return;
+  if (state.phase !== "starting" || !serverAttached) return;
+  const ready = state.voiceSource === "codex" ? peer?.connectionState === "connected" : channel?.readyState === "open" || fishConnected;
+  if (!ready) return;
   set({ phase: "live", startedAt: Date.now() });
 }
 
@@ -474,16 +492,17 @@ async function endOnServer(callId: string): Promise<void> {
 }
 
 function onChannelMessage(raw: unknown) {
-  let event: { type?: unknown; delta?: unknown };
+  let event: CaptionEvent;
   try {
-    event = JSON.parse(String(raw)) as { type?: unknown; delta?: unknown };
+    event = JSON.parse(String(raw)) as CaptionEvent;
   } catch {
     return;
   }
+  if (!event || typeof event !== "object") return;
   if (event.type === "session.closed") return onSessionClosed();
   const next = applyCaption(state, event);
   if (next.caption === state.caption && next.heard === state.heard) return;
-  if (event.type === "session.input_transcript.delta") showHeard(next.heard);
+  if (userCaption(event)) showHeard(next.heard);
   else set(next);
 }
 
@@ -531,7 +550,7 @@ function stopConnectWait() {
 }
 
 function sendClose() {
-  if (channel?.readyState === "open") {
+  if (state.voiceSource !== "codex" && channel?.readyState === "open") {
     try { channel.send(JSON.stringify({ type: "session.close" })); } catch {}
   }
 }

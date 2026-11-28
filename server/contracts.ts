@@ -9,6 +9,7 @@ import type {
 import type { LocalModelFacts, OllamaProblem } from "../shared/local-model.ts";
 import type { ProviderIcon } from "../shared/provider-icon.ts";
 import type { ContextBreakdown } from "../shared/context-breakdown.ts";
+import type { LiveVoiceStarter } from "./live-call-controller.ts";
 
 export type { CloudBackend, EffortLevel, ModelSelection } from "../shared/wire.ts";
 export type {
@@ -653,6 +654,8 @@ export interface ProviderInstance {
   readonly signOut?: () => Promise<void>;
   /** Drops what was last learned about this instance's sign-in, so the next read asks the engine again. */
   readonly forgetAuthentication?: () => void;
+  /** Open a voice session with this instance's native account when the selected model supports it. */
+  readonly liveVoice?: (model: string | undefined) => LiveVoiceStarter | undefined;
   readonly adapter: ProviderAdapter;
   snapshot(): Promise<ProviderSnapshot>;
   /** Cheap one-shot text call (titles, summaries); the signal is a best-effort cap. */

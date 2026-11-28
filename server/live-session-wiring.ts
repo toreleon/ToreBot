@@ -1,17 +1,31 @@
 import { productName } from "./brand.ts";
-import type { LiveCallDeps } from "./live-call-controller.ts";
+import type { LiveCallDeps, LiveVoiceStarter } from "./live-call-controller.ts";
 import { openLiveSocket, relayedProvider } from "./live-call-controller.ts";
-import { createLiveSession, liveAttachUrl, type LiveBot, type LiveEndpoint, type LiveHistoryMessage } from "./live-call.ts";
+import { createLiveSession, liveAttachUrl, liveHistoryFrom, LiveSessionError, type LiveBot, type LiveEndpoint, type LiveHistoryMessage } from "./live-call.ts";
 import { elevenLabsLiveCallRefusal, fishLiveCallRefusal, geminiLiveCallRefusal } from "./live-access.ts";
 import type { LiveConfig } from "./live-config.ts";
 import { createFishLiveSession, endFishLiveSession, fishKeyPrint, FishRelays, fishSpeakingLanguage, setFishAgentLanguage, setUpFishAgent } from "./live-fish.ts";
 import { createElevenLabsLiveSession, setUpElevenLabsAgent } from "./live-elevenlabs.ts";
 import { createGeminiLiveSession } from "./live-gemini.ts";
+import { sinceFreshStart } from "./fresh-start.ts";
 import type { LiveRouteDeps } from "./routes/live.ts";
+import type { Store } from "./store.ts";
+
+export function liveConversationInputs(store: Pick<Store, "bot" | "activePath">): Pick<LiveSessionWiringInput, "bot" | "history"> {
+  return {
+    bot(botId) {
+      const bot = store.bot(botId);
+      if (!bot) throw new LiveSessionError("That bot no longer exists.", 404);
+      return { name: bot.name, title: bot.title, description: bot.description, voice: bot.voice };
+    },
+    history: (threadId) => liveHistoryFrom(sinceFreshStart(store.activePath(threadId))),
+  };
+}
 
 export interface LiveSessionWiringInput {
   bot(botId: string): LiveBot;
   history(threadId: string): LiveHistoryMessage[];
+  codexVoice?(botId: string, threadId: string): LiveVoiceStarter | undefined;
   cloudHome: boolean;
   othersOnLoopback(): boolean;
   /** Saves the Fish Audio or ElevenLabs agent the harness set up, with the account it belongs to. */
@@ -29,7 +43,7 @@ export interface LiveSessionWiringInput {
 /** How a Live call's session starts and is followed, per provider: GPT-Live's WebRTC session and sideband on OpenAI or
  * Azure, or a Fish Audio agent, Gemini Live session or ElevenLabs agent conversation followed through its client's relay. */
 export function liveSessionWiring(input: LiveSessionWiringInput): {
-  calls: Pick<LiveCallDeps, "fishRefusal" | "geminiRefusal" | "elevenlabsRefusal" | "createSession" | "openSocket" | "attachUrl">;
+  calls: Pick<LiveCallDeps, "codexVoice" | "fishRefusal" | "geminiRefusal" | "elevenlabsRefusal" | "createSession" | "openSocket" | "attachUrl">;
   fishRelay: LiveRouteDeps["fishRelay"];
 } {
   const relays = new FishRelays();
@@ -98,6 +112,10 @@ export function liveSessionWiring(input: LiveSessionWiringInput): {
   return {
     fishRelay: (sessionId, token) => relays.find(sessionId, token),
     calls: {
+      codexVoice: (botId, threadId) => {
+        const start = input.codexVoice?.(botId, threadId);
+        return start ? (options) => start({ ...options, bot: input.bot(botId), history: input.history(threadId), cloudHome: input.cloudHome }) : undefined;
+      },
       fishRefusal: (auth) => fishLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),
       geminiRefusal: (auth) => geminiLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),
       elevenlabsRefusal: (auth) => elevenLabsLiveCallRefusal(auth, { othersOnLoopback: input.othersOnLoopback() }),

@@ -1410,6 +1410,23 @@ describe("LiveCallController relay", () => {
       expect(t.socket().appends("commentary").at(-1)).toMatchObject({ content: "Thanks, I'll go ahead." });
     });
 
+    it("routes permission decisions to chat on a Codex call", async () => {
+      const socket = new FakeSocket("codex", "");
+      socket.open();
+      const t = setup({ codexVoice: () => async () => ({ sdp: "answer", voice: "cove", socket }) });
+      t.settings.key = "";
+      await t.controller.start({ auth: owner, ...BOT, client: "desktop", sdp: "offer" });
+      t.message(approval({ subtitle: "Open the report" }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(socket.appends("instructions").at(-1)?.content).toContain(LIVE_COPY.permissionInChat);
+      socket.receive({ type: "session.input_transcript.delta", delta: "yes", start_ms: 100, end_ms: 100 });
+      socket.receive({ type: "session.delegation.created", offset_ms: 110, delegation: { id: "delegation", target: "client" } });
+      await vi.advanceTimersByTimeAsync(CONSENT_SETTLE_MS + 1);
+      expect(t.deps.respond).not.toHaveBeenCalled();
+      expect(socket.appends("instructions").at(-1)?.content).toBe(LIVE_COPY.permissionInChat);
+      await t.controller.shutdown();
+    });
+
     it("denies with the call's reason", async () => {
       const t = await live();
       t.message(approval());

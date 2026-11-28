@@ -35,7 +35,8 @@ separate Live key when one is saved (`live.key`, `OMB_OPENAI_LIVE_KEY`, or the
 desktop credential `openaiLiveKey`), else the OpenAI API key from Settings →
 API keys (`openai.key`, `OMB_OPENAI_API_KEY`); `liveCallKey` in
 `server/live-settings.ts`. `GET /api/config` reports `live.configured` and
-`live.keySource` (`live` or `openai`), never the key. Without either key,
+`live.keySource` (`live` or `openai`), never the key. For a thread without a
+native Codex sign-in route, without either key,
 `POST /api/live/session` answers
 `409 { "error": "Live calls use your own OpenAI key. Add it in Settings → API keys.", "needsKey": true }`
 before anything reaches OpenAI, and the companion passes it to the phones
@@ -52,6 +53,26 @@ phone's start (through the companion or by its own client) and a desktop's
 start answer 409 `needsKey`; after the OpenAI key is saved through
 `PUT /api/config`, a phone's call starts with that key; a separate Live key
 then wins; neither key appears in the config or the log.
+
+## Live calls with a Codex sign-in
+
+Sign in to **Codex** with ChatGPT under **Settings → AI → Providers**. Choose
+an OpenAI model from that Codex account for the chat and pick **Live** in the
+call menu. When the call service is OpenAI and there is no saved OpenAI key,
+the call uses the selected chat's Codex login through App Server WebRTC. Codex
+must be current enough to support `thread/realtime/start` with `version: "v3"`
+and the account must have voice access. The call speaks English. Review any
+permission requests in the chat.
+
+```sh
+pnpm exec vitest run server/live-codex.e2e.test.ts src/lib/live-call-media.test.ts
+```
+
+The end-to-end test launches the verification server with a synthetic Codex
+account. It checks the WebRTC offer and answer without a saved key, the selected
+thread receiving the spoken request, its reply going back through App Server,
+and the finished call record. The fixture uses synthetic SDP and transcripts.
+Audio and ChatGPT account eligibility require a real call.
 
 ## Azure OpenAI as the Live provider
 

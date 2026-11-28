@@ -25,8 +25,8 @@ const bot: Bot = {
 
 const render = (element: ReturnType<typeof createElement>) =>
   renderToStaticMarkup(createElement(StoreProvider, null, element));
-const renderOnCloud = (element: ReturnType<typeof createElement>) => {
-  const config = { cloudHome: true, live: { configured: true, voice: "marin", readTypedReplies: true, idleMinutes: 5 } } as AppState["config"];
+const renderOnCloud = (element: ReturnType<typeof createElement>, configured = true) => {
+  const config = { cloudHome: true, live: { configured, voice: "marin", readTypedReplies: true, idleMinutes: 5 } } as AppState["config"];
   const value = { state: { ...initialState, config }, dispatch: vi.fn(), flushBotPatches: async () => null, refreshInstances: async () => {}, refreshModels: async () => {} };
   return renderToStaticMarkup(createElement(BotEditorStore, { value, children: element }));
 };
@@ -159,6 +159,15 @@ describe("LiveCallSettings", () => {
     const none = withLive({ ...base, configured: false });
     expect(none).toContain("Live calls use your own OpenAI key. Add it in Settings → AI → Other services.");
     expect(none).not.toContain("Remove key");
+  });
+
+  it("shows the ChatGPT sign-in for a Codex call", () => {
+    const settings = createElement(LiveCallSettings, { voiceSource: "codex", onClose: vi.fn() });
+    for (const markup of [render(settings), renderOnCloud(settings, false)]) {
+      expect(markup).toContain("Live uses the ChatGPT account signed in to Codex.");
+      expect(markup).not.toContain("Change key");
+      expect(markup).not.toContain("per minute");
+    }
   });
 
   it("offers Gemini's own voices for Gemini calls, not GPT-Live's", () => {

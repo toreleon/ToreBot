@@ -33,6 +33,7 @@
 //   FAKE_CODEX_APPROVAL_REQUEST  JSON {method, params} override in approval mode
 //   FAKE_CODEX_ACCOUNT_EMAIL  synthetic ChatGPT identity (default ada@example.test)
 //   FAKE_CODEX_ACCOUNT_MODE  chatgpt (default) | api-key | none | unsupported | error | hang
+//   FAKE_CODEX_REALTIME_EVENTS  path to ordered {method, params} notifications for a WebRTC call
 //   FAKE_CODEX_LOGIN_FILE  "1": the login lives in $CODEX_HOME/auth.json, as codex-cli keeps it: `login --device-auth` prints a
 //     device code and writes it (FAKE_CODEX_DEVICE_EMAIL names the account), `login status` and account/read report it,
 //     `logout` removes it; each call appends {args, codexHome} to FAKE_CODEX_LOGIN_LOG
@@ -278,6 +279,7 @@ const logStartup = (event: string) => {
 };
 let decision: unknown = null;
 let experimentalApi = false;
+const realtimeEvents = process.env.FAKE_CODEX_REALTIME_EVENTS;
 
 const out = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\n");
 let nativeThreadId = "codex-thread-1";
@@ -659,6 +661,34 @@ process.stdin.on("data", (chunk) => {
         out({ jsonrpc: "2.0", id: msg.id, result: { account, requiresOpenaiAuth: true } });
         break;
       }
+      case "thread/realtime/listVoices":
+        out({ id: msg.id, result: { voices: { v3: ["cove", "marin"], defaultV1: "cove" } } });
+        break;
+      case "thread/realtime/start":
+        if (!experimentalApi || !realtimeEvents) {
+          out({ id: msg.id, error: { code: -32601, message: "Fixture realtime unavailable" } });
+          break;
+        }
+        notify("thread/realtime/started", { version: "v3", realtimeSessionId: "fixture-voice" });
+        notify("thread/realtime/sdp", { sdp: "v=fixture-answer\r\n" });
+        out({ id: msg.id, result: {} });
+        void waitForGate(realtimeEvents, 15_000).then(() => {
+          if (!existsSync(realtimeEvents)) return;
+          const events = JSON.parse(readFileSync(realtimeEvents, "utf8")) as Array<{ method: string; params: Record<string, unknown> }>;
+          for (const { method, params } of events) notify(method, params);
+        });
+        break;
+      case "thread/realtime/appendText":
+        out({ id: msg.id, result: {} });
+        break;
+      case "thread/realtime/appendSpeech":
+        out({ id: msg.id, result: {} });
+        notify("thread/realtime/transcript/done", { role: "assistant", text: msg.params.text });
+        break;
+      case "thread/realtime/stop":
+        out({ id: msg.id, result: {} });
+        notify("thread/realtime/closed", { reason: "requested" });
+        break;
       case "model/list":
         if (msg.params?.cursor === "page-2") {
           out({

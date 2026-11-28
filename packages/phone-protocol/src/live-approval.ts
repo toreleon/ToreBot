@@ -142,4 +142,5 @@ export const LIVE_COPY = {
   unpaired: "The call has ended because the phone that started it was unpaired from this computer.",
   goodbye: "The user asked to end the call. Say a short goodbye in one sentence and nothing else; the call ends right after.",
   permissionRequest: (prompt: string) => `You need the user's permission. Say it in your own words: ${prompt} Ask for a clear yes or no, then delegate their answer.`,
+  permissionInChat: "Ask the user to approve or decline the permission request in the chat.",
 };

@@ -7022,6 +7022,7 @@
   "call.live.cost": "Via OpenAI GPT-Live, about $0.05 per minute.",
   "call.live.disclosure": "A Live call sends your voice to OpenAI, along with the chat's recent messages, the bot's answers and the details of any approval it asks for. The OpenAI key stays on your computer.",
   "call.live.disclosureCloud": "A Live call sends your voice to OpenAI, along with the chat's recent messages, the bot's answers and the details of any approval it asks for. The OpenAI key stays in the Cloud.",
+  "call.live.disclosureCodex": "Live uses the ChatGPT account signed in to Codex. OpenAI receives your voice, recent messages, bot replies and approval prompts.",
   "call.live.device.ios": "an iPhone",
   "call.live.device.android": "an Android phone",
   "call.live.device.desktop": "another window",

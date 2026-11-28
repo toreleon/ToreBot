@@ -381,6 +381,25 @@ describe("live call media", () => {
     expect(liveMedia()).toMatchObject({ phase: "live", startedAt: 1_004_000 });
   });
 
+  it("uses the WebRTC connection for Codex readiness and hangs up through the server", async () => {
+    request.mockResolvedValueOnce({ call: { ...call, status: "live", voiceSource: "codex" }, transport: { type: "webrtc", sdp: "answer" } });
+    peer.channel.readyState = "connecting";
+    await startLiveCall({ botId: "b1", threadId: "t1" });
+    expect(liveMedia().phase).toBe("starting");
+    peer.connectionState = "connected";
+    peer.onconnectionstatechange?.();
+    expect(liveMedia()).toMatchObject({ phase: "live", voiceSource: "codex" });
+    peer.channel.open();
+    peer.channel.onmessage?.({ data: JSON.stringify({ type: "input_transcript.added", item: { text: "Hello" } }) });
+    expect(liveMedia().heard).toBe("Hello");
+    peer.channel.onmessage?.({ data: JSON.stringify({ type: "output_transcript.added", item: { text: "Hi there" } }) });
+    expect(liveMedia().caption).toBe("Hi there");
+    await hangUpLiveCall();
+    expect(peer.channel.sent).toEqual([]);
+    expect(endRequests()).toEqual(["c1"]);
+    expect(track.stopped).toBe(true);
+  });
+
   it("waits for the harness when the data channel opens first", async () => {
     peer.channel.readyState = "connecting";
     await startLiveCall({ botId: "b1", threadId: "t1" });

@@ -8,7 +8,10 @@ import { join } from "node:path";
 
 import { DATA_DIR } from "../config.ts";
 import { cloudHomeConfigured } from "../cloud-home.ts";
+import { stripWorkspaceCredentialEnv } from "../credential-env.ts";
 import { hostedWorkspaceConfigured } from "../enterprise.ts";
+import { augmentedPath } from "../env-path.ts";
+import { PLAN_TOKEN_BRIDGE_ENV } from "./codex-plan-token.ts";
 
 /** One folder per added account, named by a hash of its instance id. */
 export function chatgptAccountDirectory(instanceId: string, dataDir: string = DATA_DIR): string {
@@ -24,4 +27,23 @@ export function chatgptAccountHome(instanceId: string, dataDir: string = DATA_DI
 export function chatgptAccountSignsInByDevice(config: unknown, env: NodeJS.ProcessEnv = process.env): boolean {
   return (config as { authMode?: unknown } | null | undefined)?.authMode === "chatgpt-plan"
     && (hostedWorkspaceConfigured(env) || cloudHomeConfigured(env));
+}
+
+export function codexAccountEnvironment(environment: Record<string, string>, options: { directEndpoint: boolean; accountHome: string | null }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...environment, PATH: augmentedPath(), NPM_CONFIG_LOGLEVEL: "error" };
+  // A leaked API key silently flips Codex's own ChatGPT login to pay-as-you-go.
+  delete env.OPENAI_API_KEY;
+  stripWorkspaceCredentialEnv(env);
+  delete env.OPENMAUSBOT_CHATGPT_TOKEN;
+  delete env.OPENMAUSBOT_CODEX_API_KEY;
+  for (const name of PLAN_TOKEN_BRIDGE_ENV) delete env[name];
+  if (options.directEndpoint) {
+    env.OPENMAUSBOT_CODEX_API_KEY = environment.OPENMAUSBOT_CODEX_API_KEY;
+    env.CODEX_HOME = environment.CODEX_HOME;
+  }
+  if (options.accountHome) {
+    env.CODEX_HOME = options.accountHome;
+    delete env.CODEX_SQLITE_HOME;
+  }
+  return env;
 }

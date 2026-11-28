@@ -21,6 +21,8 @@ export interface LiveCallState {
   threadId: string;
   client: LiveClient;
   voice: string;
+  /** Present when the call uses the selected Codex account's ChatGPT sign-in. */
+  voiceSource?: "codex";
   /** epoch ms when the session was created */
   startedAt: number;
   status: LiveCallStatus;
@@ -69,7 +71,7 @@ export type LiveKeySource = "live" | "openai" | "fishAudio" | "gemini" | "eleven
 
 /** Non-secret Live settings, as GET /api/config and PATCH /api/live/settings report them. */
 export interface LiveSettings {
-  /** A Live call has everything it needs: a key (`keySource` says which; never the key itself), and for Azure a valid endpoint and deployment. */
+  /** The chosen service has a key (`keySource` says which), plus an endpoint and deployment where required. Codex sign-in is resolved per thread. */
   configured: boolean;
   keySource?: LiveKeySource;
   /** Absent means "openai". With "azure" or "custom" only the `live` key is used, with "fish" only the Fish Audio key, with "gemini" only the

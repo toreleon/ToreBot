@@ -1,4 +1,4 @@
-// The provider key is never read or written here; without one a start answers 409 `needsKey`. A phone can never send device-revoked.
+// Only the companion can report device revocation. The route never reads or writes provider keys.
 import type { IncomingMessage } from "node:http";
 import { z } from "zod";
 import type { LiveFishRelayCommand, LiveFishRelayEvent, LiveProvider, LiveSettings } from "../../shared/wire.ts";

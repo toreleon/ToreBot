@@ -7,17 +7,14 @@ import { TEAM_TOOLS_FAILED, teamToolsFailed } from "./team-tools.ts";
 import { enabledMcpMounts, mcpStartupTracker, supportsMcpStartup } from "./codex-mcp-startup.ts";
 import { boxAdmittedEnv, boxProxyEnvNames, customServerEnvBox, type McpApprovalMode, mountMcpServer } from "./codex-mcp-mount.ts";
 import { reportUnsupportedCalls, rolloutMark, type RolloutMark } from "./codex-unsupported-calls.ts";
-// The `codex` CLI headless over its app-server JSON-RPC (NDJSON on stdio): completion is
-// `turn/completed`, approvals arrive as server→client requests, resumeCursor is the codex thread id.
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { codexConfigMcp, codexConfigRunsServer, codexMcpDisableArgs, mountedMcpServerName } from "./codex-mcp-names.ts";
 
-import { stripWorkspaceCredentialEnv } from "../config.ts";
 import { laterStartup, openStartupModelCatalog, unconfirmedModelCatalog, writeStartupModelCache } from "../startup-model-catalog.ts";
-import { chatgptAccountDirectory, chatgptAccountHome, chatgptAccountSignsInByDevice } from "./codex-account-home.ts";
+import { chatgptAccountDirectory, chatgptAccountHome, chatgptAccountSignsInByDevice, codexAccountEnvironment } from "./codex-account-home.ts";
 import { serverVersion } from "../environment.ts";
 import { ChatGptPlanAuthController } from "./chatgpt-plan-auth.ts";
 import { chatgptPlanCodexArgs, PLAN_TOKEN_BRIDGE_ENV, planTokenRenewal, startPlanTokenBridge, type PlanTokenBridge } from "./codex-plan-token.ts";
@@ -43,7 +40,6 @@ import type {
 import { newEventId, newId } from "../contracts.ts";
 import { codexSelectedProviderArgs, codexThreadSelection, decodeCodexSelection, OFFICIAL_CODEX_PROVIDER, readCodexModelCatalog, STATIC_CODEX_MODELS } from "./codex-catalog.ts";
 import { codexBackgroundProviderArgs, codexBackgroundRoute, runCodexBackgroundRoute, runCodexOneShot } from "./codex-background-text.ts";
-import { augmentedPath } from "../env-path.ts";
 import { classifyError, computeBackoff, interruptibleDelay, RETRY_MAX_ATTEMPTS } from "./retry.ts";
 import { appendNative } from "./native.ts";
 import { answersAlone, permissionLaunchCwd, shellRequest } from "./permission-command.ts";
@@ -52,6 +48,7 @@ import { codexDeveloperInstructions, codexSandboxNote, syncCodexInstructions } f
 import { volatileContextNote, withContextNote } from "./prompt-split.ts";
 import type { ApprovalMode } from "../../shared/approval-mode.ts";
 import { CodexDeviceAuthController } from "./codex-device-auth.ts"; import { messageItem } from "../harness/text-items.ts";
+import { startCodexLive } from "./codex-live.ts";
 import { codexAccountEmail, codexHome } from "./codex-identity.ts";
 import { keepChatsOutOfCodexHistory, linkSharedCodexHome } from "./codex-shared-home.ts";
 import { mcpAppApprovalForm, mcpAppApprovalText, mcpElicitationDeclined, plainRecord } from "./codex-app-approval.ts";
@@ -218,26 +215,7 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
     // Where the browser sign-in cannot call back, an added ChatGPT account is Codex's own login in a Codex home of its own.
     const deviceHome = chatgptAccountSignsInByDevice(config) ? chatgptAccountHome(instanceId) : null;
     const plan = config.authMode === "chatgpt-plan" && !deviceHome, planDirectory = chatgptAccountDirectory(instanceId);
-    const childEnv = (): Record<string, string | undefined> => {
-      const env: Record<string, string | undefined> = {
-        ...process.env,
-        ...input.environment,
-        PATH: augmentedPath(),
-        NPM_CONFIG_LOGLEVEL: "error",
-      };
-      // A leaked API key silently flips Codex's own ChatGPT login to pay-as-you-go.
-      delete env.OPENAI_API_KEY;
-      stripWorkspaceCredentialEnv(env);
-      delete env.OPENMAUSBOT_CHATGPT_TOKEN;
-      delete env.OPENMAUSBOT_CODEX_API_KEY;
-      for (const name of PLAN_TOKEN_BRIDGE_ENV) delete env[name];
-      if (config.endpoint) {
-        env.OPENMAUSBOT_CODEX_API_KEY = input.environment.OPENMAUSBOT_CODEX_API_KEY;
-        env.CODEX_HOME = input.environment.CODEX_HOME;
-      }
-      if (plan || deviceHome) { env.CODEX_HOME = join(planDirectory, "codex"); delete env.CODEX_SQLITE_HOME; }
-      return env;
-    };
+    const childEnv = () => codexAccountEnvironment(input.environment, { directEndpoint: Boolean(config.endpoint), accountHome: plan ? join(planDirectory, "codex") : deviceHome });
     // The person's Codex setup is linked in, its login stays its own; Codex refuses a CODEX_HOME that does not exist.
     const prepareDeviceHome = () => { if (deviceHome) linkSharedCodexHome(codexHome({ ...process.env, ...input.environment }), deviceHome); };
     try { prepareDeviceHome(); } catch {}
@@ -298,6 +276,7 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
     // OpenAI can refuse Codex's own ChatGPT login while `codex login status` still reports it. Only a
     // stored ChatGPT login is marked: an API-key login cannot be fixed by a ChatGPT sign-in.
     const ownLogin = !plan && !routed;
+    let liveVoiceAccount = new AbortController();
     const loginCheck = codexLoginCheck(config.cli);
     const loginMark = (): [string, string] | null => {
       const env = childEnv();
@@ -1488,6 +1467,14 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
     refreshModels,
     ...(startupModelRefresh ? { startupModelRefresh } : {}),
     generateMemoryText,
+    liveVoice: (model) => {
+      if (!ownLogin || !input.enabled || decodeCodexSelection(model || models.default).modelProvider !== OFFICIAL_CODEX_PROVIDER) return undefined;
+      return (voice) => {
+        prepareDeviceHome();
+        const env = childEnv();
+        return startCodexLive({ ...voice, cli: config.cli, env, signal: AbortSignal.any([voice.signal, liveVoiceAccount.signal]) });
+      };
+    },
     ...(plan ? { authenticationMethod: "browser-pkce" as const } : {}),
     ...(!config.endpoint ? {
       startAuthentication: async () => {
@@ -1505,8 +1492,11 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
       signOut: async () => {
         if (!planAuth) {
           const mark = loginMark();
-          await warm.closeAll("signed out"); await authentication.signOut();
-          loginAccepted(mark);
+          liveVoiceAccount.abort("signed-out");
+          try {
+            await warm.closeAll("signed out"); await authentication.signOut();
+            loginAccepted(mark);
+          } finally { if (!disposed) liveVoiceAccount = new AbortController(); }
           return;
         }
         planSigningOut = true;
@@ -1572,6 +1562,7 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
     },
     dispose: async () => {
       disposed = true;
+      liveVoiceAccount.abort("signed-out");
       planGeneration++;
       await authentication.dispose();
       await planAuth?.dispose();

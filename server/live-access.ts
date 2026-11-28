@@ -8,6 +8,7 @@ export const LIVE_CUSTOM_REFUSAL = "Live calls here go through a custom endpoint
 export const LIVE_FISH_REFUSAL = "Live calls here go through Fish Audio, so only an admin or the owner of this server can start one. Ask an admin if you need a call.";
 export const LIVE_GEMINI_REFUSAL = "Live calls here go through Gemini, so only an admin or the owner of this server can start one. Ask an admin if you need a call.";
 export const LIVE_ELEVENLABS_REFUSAL = "Live calls here go through ElevenLabs, so only an admin or the owner of this server can start one. Ask an admin if you need a call.";
+export const LIVE_CODEX_REFUSAL = "Live calls through Codex can be started by an admin or the owner of this server.";
 
 export interface LiveCallPlace {
   /** A local request may not be the owner, because other people use this server and every bot's shell is a local caller

@@ -8,8 +8,8 @@ import { botCallVoice, clampAppend, commentaryChunks, geminiLiveVoice, LiveTrans
 import { signInWaits } from "../shared/sign-in-request.ts";
 import type { LiveCallRecord, LiveCallState, LiveClient, LiveElevenLabsTransport, LiveEndReason, LiveFishTransport, LiveGeminiTransport, LiveProvider } from "../shared/wire.ts";
 import { FISH_AGENT_VOICE } from "./live-fish.ts";
-import { LIVE_NEEDS_KEY, liveAuthHeaders, liveCallSummaryLine, liveProviderName, LiveSessionError, liveVoice, spokenHangUp, type LiveEndpoint } from "./live-call.ts";
-import { LIVE_CUSTOM_REFUSAL } from "./live-access.ts";
+import { LIVE_NEEDS_KEY, liveAuthHeaders, liveCallSummaryLine, liveProviderName, LiveSessionError, liveVoice, spokenHangUp, type LiveBot, type LiveEndpoint, type LiveHistoryMessage } from "./live-call.ts";
+import { LIVE_CODEX_REFUSAL, LIVE_CUSTOM_REFUSAL } from "./live-access.ts";
 import { scrubHeldSecrets } from "./redact.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import type { Message, StoreChange } from "./store.ts";
@@ -44,6 +44,9 @@ export interface LiveSocket {
 export type LiveActivity = "idle" | "working" | "waiting";
 export type LiveSessionAnswer = { sessionId: string; sdp: string } | { sessionId: string; fish: LiveFishTransport } | { sessionId: string; gemini: LiveGeminiTransport }
   | { sessionId: string; elevenlabs: LiveElevenLabsTransport };
+type LiveVoiceOptions = { sdp: string; voice: string; signal: AbortSignal };
+type LiveVoiceSession = { sdp: string; voice: string; socket: LiveSocket };
+export type LiveVoiceStarter = (input: LiveVoiceOptions & { bot: LiveBot; history: LiveHistoryMessage[]; cloudHome: boolean }) => Promise<LiveVoiceSession>;
 export type LiveCallStarted =
   | { call: LiveCallState; sdp: string; fish?: undefined; gemini?: undefined; elevenlabs?: undefined }
   | { call: LiveCallState; sdp?: undefined; fish: LiveFishTransport; gemini?: undefined; elevenlabs?: undefined }
@@ -73,6 +76,7 @@ export interface LiveCallDeps {
   settings(): { key: string; endpoint: LiveEndpoint | null; setupProblem?: string | null; provider?: LiveProvider; voice: string; geminiVoice?: string; readTypedReplies: boolean; idleMinutes: number };
   /** The called bot's own Live call voice, used over the app's when it is the call provider's. */
   botVoice?(botId: string): string | undefined;
+  codexVoice?(botId: string, threadId: string): ((options: LiveVoiceOptions) => Promise<LiveVoiceSession>) | undefined;
   /** Why this caller may not hold a call through Azure OpenAI; null when they may. Required, so no wiring can leave it out. */
   azureRefusal(auth: RequestAuth): string | null;
   /** The same for the relayed providers, where the harness hears the call only through its client's reports. Required too. */
@@ -123,9 +127,8 @@ interface Call {
   device: string | null;
   personKey: string | undefined;
   botName: string;
-  key: string;
-  endpoint: LiveEndpoint;
-  sessionId: string;
+  provider: LiveProvider | "codex";
+  startup: AbortController;
   socket: LiveSocket | null;
   attached: boolean;
   transcript: LiveTranscript;
@@ -169,6 +172,7 @@ const CLOSE_REASONS: Record<string, LiveEndReason> = {
   content: "content",
   remote_hangup: "remote-hangup",
   connection_lost: "connection-lost",
+  signed_out: "signed-out",
 };
 
 export class LiveCallController {
@@ -186,6 +190,11 @@ export class LiveCallController {
 
   async start(input: { auth: RequestAuth; device?: string; botId: string; botName: string; threadId: string; client: LiveClient; sdp?: string }): Promise<LiveCallStarted> {
     const settings = this.deps.settings();
+    const key = settings.key.trim();
+    const endpoint = settings.endpoint;
+    const codex = !key && endpoint?.provider === "openai" && (!settings.provider || settings.provider === "openai")
+      ? this.deps.codexVoice?.(input.botId, input.threadId) : undefined;
+    if (codex && this.deps.azureRefusal(input.auth)) throw new LiveSessionError(LIVE_CODEX_REFUSAL, 403);
     // First: someone refused here is not told about a running call, or sent to set Azure or a relayed service up.
     // The chosen relayed service comes before a key's endpoint, so its refusal and its mismatch check apply.
     const relayedChoice = relayedProvider(settings.provider);
@@ -207,45 +216,46 @@ export class LiveCallController {
     if (!relayed && !input.sdp) throw new LiveSessionError("The call request was not valid.", 400);
     if (this.call && this.call.state.status !== "ended") throw new LiveCallBusyError({ ...this.call.state });
     if (input.device && this.revokedDevices.has(input.device)) throw new LiveCallSignedOutError();
-    const key = settings.key.trim();
-    const endpoint = settings.endpoint;
-    if (settings.setupProblem || !key || !endpoint) throw new LiveSessionError(settings.setupProblem || LIVE_NEEDS_KEY, 409);
+    if (!endpoint || (!codex && (settings.setupProblem || !key))) throw new LiveSessionError(settings.setupProblem || LIVE_NEEDS_KEY, 409);
     if (relayed !== relayedProvider(endpoint.provider)) throw new LiveSessionError(settings.setupProblem || LIVE_NEEDS_KEY, 409);
     const botVoice = this.deps.botVoice?.(input.botId);
     const voice = relayed === "gemini" ? geminiLiveVoice(botCallVoice(botVoice, settings.geminiVoice, true))
       : relayed ? FISH_AGENT_VOICE : liveVoice(botCallVoice(botVoice, settings.voice, false));
-    const call = this.newCall(input, key, endpoint, voice);
+    const call = this.newCall(input, codex ? "codex" : endpoint.provider, voice);
     // Taken before the first await: a second start in the same tick is refused.
     this.call = call;
-    let session: LiveSessionAnswer;
+    let session: LiveSessionAnswer | LiveVoiceSession;
     try {
-      session = await this.deps.createSession({ key, endpoint, sdp: relayed ? "" : input.sdp ?? "", botId: input.botId, threadId: input.threadId, voice });
+      const sdp = relayed ? "" : input.sdp ?? "";
+      session = codex ? await codex({ sdp, voice, signal: call.startup.signal })
+        : await this.deps.createSession({ key, endpoint, sdp, botId: input.botId, threadId: input.threadId, voice });
     } catch (error) {
       if (this.call === call) this.call = null;
       this.deps.log(`[live] call failed bot=${input.botId} client=${input.client} status=${error instanceof LiveSessionError ? error.status : "error"}`);
       throw error;
     }
+    const closeOrphan = () => "socket" in session ? session.socket.close() : this.closeOrphan(session.sessionId, key, endpoint);
     if (this.call !== call) {
-      this.closeOrphan(session.sessionId, key, endpoint);
+      closeOrphan();
       throw new LiveSessionError("The call was cancelled.", 503);
     }
     try {
-      call.sessionId = session.sessionId;
+      if ("socket" in session) call.state.voice = session.voice;
       call.state.startedAt = this.now();
       call.lastActivityAt = this.now();
       call.lastActivity = this.deps.activity(input.botId, input.threadId);
       if (call.lastActivity === "working") this.beginWork(call);
       call.unsubscribe = this.deps.store.onChange((change) => this.onStoreChange(call, change));
-      this.deps.log(`[live] call started bot=${input.botId} voice=${voice} client=${input.client}`);
+      this.deps.log(`[live] call started bot=${input.botId} voice=${call.state.voice} client=${input.client}`);
       this.emit(call);
       // Set before attach: a sideband that fails at once runs finish, which clears this interval.
       call.idleTimer = setInterval(() => this.guarded(call, () => this.checkIdle(call)), IDLE_CHECK_MS);
       call.idleTimer.unref?.();
-      this.attach(call);
+      this.attach(call, () => "socket" in session ? session.socket : this.deps.openSocket(this.deps.attachUrl(session.sessionId, endpoint), key, endpoint));
     } catch (error) {
       const sidebandOpened = call.socket !== null;
       this.finish(call, "error", "The call could not start.");
-      if (!sidebandOpened) this.closeOrphan(session.sessionId, key, endpoint);
+      if (!sidebandOpened) closeOrphan();
       throw error;
     }
     const state = { ...call.state };
@@ -284,16 +294,16 @@ export class LiveCallController {
   }
 
 
-  private newCall(input: { auth: RequestAuth; device?: string; botId: string; botName: string; threadId: string; client: LiveClient }, key: string, endpoint: LiveEndpoint, voice: string): Call {
+  private newCall(input: { auth: RequestAuth; device?: string; botId: string; botName: string; threadId: string; client: LiveClient }, provider: Call["provider"], voice: string): Call {
     return {
-      state: { callId: randomUUID(), botId: input.botId, threadId: input.threadId, client: input.client, voice, startedAt: this.now(), status: "connecting" },
+      state: { callId: randomUUID(), botId: input.botId, threadId: input.threadId, client: input.client, voice,
+        ...(provider === "codex" ? { voiceSource: "codex" as const } : {}), startedAt: this.now(), status: "connecting" },
       auth: input.auth,
       device: input.device ?? null,
       personKey: this.deps.personKey?.(input.auth),
       botName: input.botName,
-      key,
-      endpoint,
-      sessionId: "",
+      provider,
+      startup: new AbortController(),
       socket: null,
       attached: false,
       transcript: new LiveTranscript(),
@@ -332,18 +342,19 @@ export class LiveCallController {
     };
   }
 
-  private attach(call: Call): void {
+  private attach(call: Call, openSocket: () => LiveSocket): void {
     let socket: LiveSocket;
     try {
-      socket = this.deps.openSocket(this.deps.attachUrl(call.sessionId, call.endpoint), call.key, call.endpoint);
+      socket = openSocket();
+      if (socket.readyState === 3) throw new Error("Live sideband closed");
     } catch {
-      this.finish(call, "sideband-lost", `The call could not connect to ${liveProviderName(call.endpoint.provider)}.`);
+      this.finish(call, "sideband-lost", `The call could not connect to ${liveProviderName(call.provider)}.`);
       return;
     }
     call.socket = socket;
     const attachTimer = this.later(call, () => {
-      if (!call.attached) this.finish(call, "sideband-lost", `The call could not connect to ${liveProviderName(call.endpoint.provider)}.`);
-    }, relayedProvider(call.endpoint.provider) ? FISH_ATTACH_TIMEOUT_MS : ATTACH_TIMEOUT_MS);
+      if (!call.attached) this.finish(call, "sideband-lost", `The call could not connect to ${liveProviderName(call.provider)}.`);
+    }, call.provider !== "codex" && relayedProvider(call.provider) ? FISH_ATTACH_TIMEOUT_MS : ATTACH_TIMEOUT_MS);
     socket.onopen = () => {
       call.attached = true;
       this.clear(call, attachTimer);
@@ -355,13 +366,14 @@ export class LiveCallController {
     socket.onmessage = (event) => this.guarded(call, () => this.onSideband(call, event.data));
     // Node's WebSocket reports a refused handshake as an error without a close.
     socket.onerror = () => {
-      if (!call.attached) this.finish(call, "sideband-lost", `The call could not connect to ${liveProviderName(call.endpoint.provider)}.`);
+      if (!call.attached) this.finish(call, "sideband-lost", `The call could not connect to ${liveProviderName(call.provider)}.`);
     };
     socket.onclose = () => {
       if (call.state.status === "ended") return;
       if (call.pendingEnd) this.finish(call, call.pendingEnd);
-      else this.finish(call, "sideband-lost", `The call connection to ${liveProviderName(call.endpoint.provider)} dropped.`);
+      else this.finish(call, "sideband-lost", `The call connection to ${liveProviderName(call.provider)} dropped.`);
     };
+    if (socket.readyState === SOCKET_OPEN) socket.onopen(null);
   }
 
   private closeOrphan(sessionId: string, key: string, endpoint: LiveEndpoint): void {
@@ -415,6 +427,7 @@ export class LiveCallController {
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
       try { socket.close(1000, "call ended"); } catch {}
     }
+    call.startup.abort();
     this.emit(call);
     this.writeRecord(call, reason);
     this.deps.log(liveCallSummaryLine({
@@ -495,7 +508,7 @@ export class LiveCallController {
         call.transcript.addInput(String(event.delta ?? ""), Number(event.start_ms), Number(event.end_ms));
         call.heardThroughMs = Math.max(call.heardThroughMs, Number(event.end_ms) || 0);
         this.touch(call);
-        if (call.approval && !call.approval.submitted) this.scheduleConsentCheck(call);
+        if (call.provider !== "codex" && call.approval && !call.approval.submitted) this.scheduleConsentCheck(call);
         return;
       case "session.output_transcript.delta":
         call.transcript.addOutput(Number(event.start_ms), Number(event.end_ms));
@@ -544,7 +557,8 @@ export class LiveCallController {
       return;
     }
     if (call.approval && !call.approval.submitted) {
-      await this.decide(call, heard.withoutEcho, id, said);
+      if (call.provider === "codex") this.append(call, "instructions", LIVE_COPY.permissionInChat, id);
+      else await this.decide(call, heard.withoutEcho, id, said);
       return;
     }
     const question = call.question;
@@ -779,7 +793,8 @@ export class LiveCallController {
     } else if (kind === "approval") {
       call.approval = { requestId: card.requestId, messageId: message.id, submitted: false };
       call.transcript.consumeAll();
-      this.append(call, "instructions", LIVE_COPY.permissionRequest(spokenApprovalPrompt(card)));
+      const prompt = spokenApprovalPrompt(card);
+      this.append(call, "instructions", call.provider === "codex" ? `${prompt} ${LIVE_COPY.permissionInChat}` : LIVE_COPY.permissionRequest(prompt));
     } else {
       call.question = { requestId: card.requestId, messageId: message.id, submitted: false };
       call.transcript.consumeAll();
