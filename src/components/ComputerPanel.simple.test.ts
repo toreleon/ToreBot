@@ -202,14 +202,16 @@ beforeEach(() => {
 });
 
 describe("Computer panel tabs", () => {
-  it("centres the tabs as a pill with close pinned right, in both modes", () => {
+  it("reserves space beside the tabs for their toolbar buttons in both modes", () => {
     for (const advanced of [false, true]) {
       fixture.advanced = advanced;
       fixture.values = [];
       const rendered = render(makeBot());
       const bar = rendered.nodes.find((node) => node.props["data-testid"] === "computer-tabs")!;
-      expect(String(bar.props.className).split(" ")).toEqual(expect.arrayContaining(["rounded-full", "mx-9"]));
-      expect(String(bar.props.className).split(" ")).not.toContain("flex-wrap");
+      const classes = String(bar.props.className).split(" ");
+      expect(classes).toEqual(expect.arrayContaining(["rounded-full", "me-9", "overflow-x-auto"]));
+      expect(classes.includes("ms-9")).toBe(advanced);
+      expect(classes).not.toContain("flex-wrap");
       const firstTab = Children.toArray(bar.props.children).find(isValidElement) as Node;
       expect(String(firstTab.props.className).split(" ")).toEqual(expect.arrayContaining(["shrink-0", "@max-[28rem]/paneltabs:[&>svg]:hidden"]));
       expect(rendered.nodes.some((node) => String(node.props.className ?? "").split(" ").includes("@container/paneltabs"))).toBe(true);
@@ -217,7 +219,7 @@ describe("Computer panel tabs", () => {
         .some((child) => isValidElement(child) && (child as Node).props["data-testid"] === "computer-tabs"))!;
       expect(String(row.props.className).split(" ")).toEqual(expect.arrayContaining(["relative", "flex", "justify-center"]));
       const close = rendered.nodes.find((node) => node.props["aria-label"] === "Close the Screen panel")!;
-      expect(String(close.props.className).split(" ")).toEqual(expect.arrayContaining(["absolute", "right-0"]));
+      expect(String(close.props.className).split(" ")).toEqual(expect.arrayContaining(["absolute", "end-0"]));
     }
   });
 
